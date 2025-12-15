@@ -231,7 +231,7 @@ def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
             peer_disk_state = peer_json['peer_devices'][0]['peer-disk-state']
             if peer_disk_state not in ['Diskless', 'DUnknown']:
                 oos = verify_peer(res_name, peer_json)
-                result_json['oos'][frozenset([host_name, peer_name])] = oos
+                result_json['oos'][frozenset([host_name, peer_name])] = {'value': oos}
                 diskful_peers.append(peer_json)
     else:
         print(f'Ignoring {res_name}, because it is Diskless', file=sys.stderr)
@@ -339,8 +339,8 @@ def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
 
     result_json = verify_res(res_json, peers, mbr_only, level2)
 
-    for connection_hosts, oos_value in result_json['oos'].items():
-        if oos_value > 0:
+    for connection_hosts, oos_dict in result_json['oos'].items():
+        if oos_dict['value'] > 0:
             if host_name in connection_hosts:
                 [peer_name] = connection_hosts - {host_name}
                 oos_bitmap = get_oos_bitmap(res_json, peer_name)
@@ -356,12 +356,24 @@ def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
                                                   object_hook=lambda d: {int(k): v for k, v in d.items()})
 
                 entropy_map[connection_hosts][peer_name] = peer_oos_blocks_entropy
+
+                local_higher = 0
+                peer_higher = 0
+
                 for bit_number, entropy in oos_blocks_entropy.items():
                     peer_entropy = peer_oos_blocks_entropy.get(bit_number)
                     if peer_entropy is not None:
-                        print(f'Bit {bit_number}: {host_name}={entropy:.2f} {peer_name}={peer_entropy:.2f}')
-                    else:
-                        print(f'Bit {bit_number}: {host_name}={entropy:.2f} {peer_name}=N/A')
+                        if entropy > peer_entropy:
+                            local_higher += 1
+                        elif peer_entropy > entropy:
+                            peer_higher += 1
+
+                bm_byte_per_bit = oos_bitmap[0]
+                bm_kbyte_per_bit = bm_byte_per_bit // 1024
+                log(f'\r {host_name} has higher entropy for {local_higher*bm_kbyte_per_bit} KiB\x1b[K')
+                log(f' {peer_name} has higher entropy for {peer_higher*bm_kbyte_per_bit} KiB')
+                result_json['oos'][connection_hosts][f'{host_name} higher'] = local_higher
+                result_json['oos'][connection_hosts][f'{peer_name} higher'] = peer_higher
             else:
                 log(f'TODO Connection {connection_hosts} is remote')
 
