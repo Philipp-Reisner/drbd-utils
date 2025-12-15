@@ -30,13 +30,13 @@ class LVMSnapShot:
         self.snapshot_name = f'{lv_name}_snap_{timestamp}'
         self.snapshot_path = os.path.join(vg_path, self.snapshot_name)
 
-    def __enter__(self):
+    def __enter__(self) -> 'LVMSnapShot':
         subprocess.run(['lvcreate', '-s', '-L', self.snapshot_size,
                        '-n', self.snapshot_name, self.backing_dev],
                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return self
 
-    def __exit__(self, exc_type, exc_val, exc_tb):
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         subprocess.run(['lvremove', '-f', self.snapshot_path],
                       check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return False
@@ -45,7 +45,7 @@ def log(*args, **kwargs):
     if not output_json:
         print(*args, **kwargs)
 
-def log_peer_result(peer_result):
+def log_peer_result(peer_result: dict):
     for key in peer_result:
         key_str = '-'.join(sorted(key))
         log(f'\r{key_str} out-of-sync: {peer_result[key]}')
@@ -57,7 +57,7 @@ def get_oos(res_name: str, peer_node_id: int) -> int:
     return con['peer_devices'][0]['out-of-sync']
 
 
-def wait_verify(res_name: str, peer_node_id: int):
+def wait_verify(res_name: str, peer_node_id: int) -> None:
     # drbdsetup events2 <res_name> seems to have a bug. It often stops
     # reporting any events. Therefore, I am filtering for the right resource
     # in the Python code.
@@ -80,7 +80,7 @@ def wait_verify(res_name: str, peer_node_id: int):
                 break
 
 
-def verify_peer(res_name: str, peer_json) -> int:
+def verify_peer(res_name: str, peer_json: dict) -> int:
     peer_node_id = peer_json['peer-node-id']
 
     log(f'{host_name}-{peer_json["name"]} start', end='', flush=True)
@@ -175,7 +175,7 @@ def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
     return (bm_byte_per_bit, bytes(result))
 
 
-def get_oos_bitmap(res_json, peer: str) -> tuple:
+def get_oos_bitmap(res_json: dict, peer: str) -> tuple:
     """Get the out-of-sync bitmap for a specific peer.
 
     Creates an LVM snapshot of the backing device, dumps DRBD metadata,
@@ -208,7 +208,7 @@ def local_mbr_md5(res_name: str) -> str:
     return p.stdout.decode('utf-8').split()[0]
 
 
-def verify_res(res_json, peers, mbr_only: bool, level2:bool):
+def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
     this_prog_path = os.path.realpath(__file__)
     this_prog_name = os.path.basename(this_prog_path)
     res_name = res_json['name']
@@ -267,7 +267,7 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
 
     return result_json
 
-def process_res(res_json, peers, mbr_only: bool, level2:bool):
+def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
     result_json = verify_res(res_json, peers, mbr_only, level2)
     oos_bitmaps = {}
 
@@ -281,7 +281,7 @@ def process_res(res_json, peers, mbr_only: bool, level2:bool):
 
     return result_json
 
-def json_key_to_frozenset(oos_dict):
+def json_key_to_frozenset(oos_dict: dict) -> dict:
     """Convert OOS dictionary with comma-separated string keys to frozenset keys."""
     result = {}
     for key_str, value in oos_dict.items():
@@ -290,7 +290,7 @@ def json_key_to_frozenset(oos_dict):
     return result
 
 
-def frozenset_to_json_key(result_json):
+def frozenset_to_json_key(result_json: dict) -> dict:
     """Convert frozenset keys in OOS dictionary to JSON-serializable format."""
     json_result = {}
     for res_name, res_data in result_json.items():
