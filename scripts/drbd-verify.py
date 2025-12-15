@@ -97,6 +97,108 @@ def backing_dev_res(res_name: str) -> str:
     return show_json[0]['_this_host']['volumes'][0]['backing-disk']
 
 
+def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
+    """Parse DRBD metadata dump to extract bitmap for a specific peer."""
+    # First, find the peer section and get the bitmap-index
+    bitmap_index = None
+    bm_byte_per_bit = None
+    in_peer_section = False
+    peer_pattern = re.compile(rf'peer\[{peer_node_id}\]\s*{{')
+    bitmap_index_pattern = re.compile(r'bitmap-index\s+(-?\d+);')
+    bm_byte_per_bit_pattern = re.compile(r'bm-byte-per-bit\s+(\d+);')
+
+    for raw_line in metadata_stream:
+        line = raw_line.decode('utf-8').rstrip('\n')
+        if peer_pattern.search(line):
+            in_peer_section = True
+        elif in_peer_section:
+            match = bitmap_index_pattern.search(line)
+            if match:
+                bitmap_index = int(match.group(1))
+                if bitmap_index == -1:
+                    return (bm_byte_per_bit, bytes())  # No bitmap for this peer
+                break
+            elif line.strip() == '}':
+                in_peer_section = False
+
+    if bitmap_index is None:
+        raise RuntimeError(f'Peer with node-id {peer_node_id} not found in metadata')
+
+    for raw_line in metadata_stream:
+        line = raw_line.decode('utf-8').rstrip('\n')
+        if bm_byte_per_bit is None:
+            match = bm_byte_per_bit_pattern.search(line)
+            if match:
+                bm_byte_per_bit = int(match.group(1))
+                break
+
+    if bm_byte_per_bit is None:
+        raise RuntimeError('bm-byte-per-bit field not found in metadata')
+
+    # Now find and parse the bitmap[bitmap_index] section
+    bitmap_pattern = re.compile(rf'bitmap\[{bitmap_index}\]\s*{{')
+    in_bitmap_section = False
+    result = bytearray()
+
+    for raw_line in metadata_stream:
+        line = raw_line.decode('utf-8').rstrip('\n')
+        if bitmap_pattern.search(line):
+            in_bitmap_section = True
+            continue
+        elif in_bitmap_section:
+            if line.strip() == '}':
+                break
+            if line.strip().startswith('#'):
+                continue
+
+            # Handle "X times 0xVALUE;" format and individual "0xVALUE;" values
+            times_matches = list(re.finditer(r'(\d+)\s+times\s+(0x[0-9A-Fa-f]+);', line))
+            if times_matches:
+                for times_match in times_matches:
+                    count = int(times_match.group(1))
+                    value = int(times_match.group(2), 16)
+                    value_bytes = value.to_bytes(8, byteorder='little')
+                    for _ in range(count):
+                        result.extend(value_bytes)
+                continue
+
+            # Handle standalone "0xVALUE;" values
+            hex_matches = list(re.finditer(r'(0x[0-9A-Fa-f]+);', line))
+            if hex_matches:
+                for hex_match in hex_matches:
+                    value = int(hex_match.group(1), 16)
+                    result.extend(value.to_bytes(8, byteorder='little'))
+                continue
+
+            raise RuntimeError(f'Unexpected characters {line} found in metadata')
+
+    return (bm_byte_per_bit, bytes(result))
+
+
+def get_oos_bitmap(res_json, peer: str) -> tuple:
+    """Get the out-of-sync bitmap for a specific peer.
+
+    Creates an LVM snapshot of the backing device, dumps DRBD metadata,
+    and extracts the bitmap for the specified peer.
+    """
+    res_name = res_json['name']
+    backing_dev = backing_dev_res(res_name)
+
+    [peer_node_id] = [conn['peer-node-id'] for conn in res_json['connections'] if conn['name'] == peer]
+
+    with LVMSnapShot(backing_dev) as snapshot:
+        with subprocess.Popen(['drbdmeta', '0', 'v09', snapshot.snapshot_path, 'internal', 'dump-md', '--force'],
+                             stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE) as proc:
+            bm_byte_per_bit, bitmap_data = parse_bitmap_for_peer(proc.stdout, peer_node_id)
+
+            proc.wait()
+            if proc.returncode != 0:
+                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+
+    return (bm_byte_per_bit, bitmap_data)
+
+
 def local_mbr_md5(res_name: str) -> str:
     # Reading from the backing device, since the DRBD device refuses to
     # open when it is primary on another node.
@@ -167,11 +269,15 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
 
 def process_res(res_json, peers, mbr_only: bool, level2:bool):
     result_json = verify_res(res_json, peers, mbr_only, level2)
+    oos_bitmaps = {}
 
-    # Iterate over connections that have OOS values set
-    for connection_key, oos_value in result_json['oos'].items():
+    for connection_hosts, oos_value in result_json['oos'].items():
         if oos_value > 0:
-            log(f'Connection {connection_key} has {oos_value} blocks out-of-sync')
+            if host_name in connection_hosts:
+                [peer_name] = connection_hosts - {host_name}
+                oos_bitmaps[connection_hosts] = get_oos_bitmap(res_json, peer_name)
+            else:
+                log(f'TODO Connection {connection_hosts} is remote')
 
     return result_json
 
