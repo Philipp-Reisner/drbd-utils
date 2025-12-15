@@ -21,7 +21,8 @@ def log(*args, **kwargs):
 
 def log_peer_result(peer_result):
     for key in peer_result:
-        log(f'\r{key} out-of-sync: {peer_result[key]}')
+        key_str = '-'.join(sorted(key))
+        log(f'\r{key_str} out-of-sync: {peer_result[key]}')
 
 def get_oos(res_name: str, peer_node_id: int) -> int:
     with subprocess.Popen(['drbdsetup', 'status', res_name, '--json'], stdout=subprocess.PIPE) as p:
@@ -95,7 +96,7 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
             peer_disk_state = peer_json['peer_devices'][0]['peer-disk-state']
             if peer_disk_state not in ['Diskless', 'DUnknown']:
                 oos = verify_peer(res_name, peer_json)
-                result_json['oos'][f'{host_name}-{peer_name}'] = oos
+                result_json['oos'][frozenset([host_name, peer_name])] = oos
                 diskful_peers.append(peer_json)
     else:
         print(f'Ignoring {res_name}, because it is Diskless', file=sys.stderr)
@@ -120,9 +121,10 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
                                check=True)
                 with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
                     peer_result = json.load(p.stdout)
-                    result_json['oos'].update(peer_result[res_name]['oos'])
+                    oos_update = json_key_to_frozenset(peer_result[res_name]['oos'])
+                    result_json['oos'].update(oos_update)
                     result_json['mbr_md5sums'].update(peer_result[res_name]['mbr_md5sums'])
-                    log_peer_result(peer_result[res_name]['oos'])
+                    log_peer_result(oos_update)
             except subprocess.CalledProcessError as e:
                 print(f'\nError: Failed to connect to peer "{peer_name}"', file=sys.stderr)
                 print('This tool requires passwordless SSH access to all peer nodes.', file=sys.stderr)
@@ -132,6 +134,27 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
                 sys.exit(10)
 
     return result_json
+
+
+def json_key_to_frozenset(oos_dict):
+    """Convert OOS dictionary with comma-separated string keys to frozenset keys."""
+    result = {}
+    for key_str, value in oos_dict.items():
+        hosts = key_str.split(',')
+        result[frozenset(hosts)] = value
+    return result
+
+
+def frozenset_to_json_key(result_json):
+    """Convert frozenset keys in OOS dictionary to JSON-serializable format."""
+    json_result = {}
+    for res_name, res_data in result_json.items():
+        json_res_data = res_data.copy()
+        json_res_data['oos'] = {
+            ','.join(sorted(k)): v for k, v in res_data['oos'].items()
+        }
+        json_result[res_name] = json_res_data
+    return json_result
 
 
 def main() -> int:
@@ -183,11 +206,11 @@ in JSON format."""
             result_json[res_name] = res_json
         if not args.level2:
             with open(result_file_name + '.tmp', 'w') as f:
-                f.write(json.dumps(result_json, sort_keys=True, indent=4))
+                f.write(json.dumps(frozenset_to_json_key(result_json), sort_keys=True, indent=4))
             os.rename(result_file_name + '.tmp', result_file_name)
 
     log(f'all results as JSON (also in file {result_file_name}):')
-    print(json.dumps(result_json, sort_keys=True, indent=4))
+    print(json.dumps(frozenset_to_json_key(result_json), sort_keys=True, indent=4))
     return 0
 
 
