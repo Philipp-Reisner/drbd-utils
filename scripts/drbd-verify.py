@@ -7,6 +7,9 @@ import json
 import sys
 import re
 import os
+import math
+import mmap
+from collections import Counter
 
 ssh_opts = ['-oStrictHostKeyChecking=no']
 events_re = re.compile(r'change peer-device name:(\S+) peer-node-id:(\d+) conn-name:(\S+) volume:0 replication:(\w+)->(\w+)')
@@ -267,6 +270,69 @@ def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
 
     return result_json
 
+def iterate_oos_offsets(bm_byte_per_bit: int, bitmap_data: bytes):
+    """Yield disk offsets (in bytes) for each set bit in the bitmap."""
+    for byte_offset in range(0, len(bitmap_data), 8):
+        # Read 8 bytes as a 64-bit little-endian integer
+        value = int.from_bytes(bitmap_data[byte_offset:byte_offset+8], byteorder='little')
+
+        if value == 0:
+            continue
+
+        for bit_pos in range(64):
+            if value & (1 << bit_pos):
+                bit_number = (byte_offset // 8) * 64 + bit_pos
+                yield bit_number
+
+def shannon_entropy(data: bytes) -> float:
+    """Calculate Shannon entropy of binary data.
+
+    Returns entropy in bits per byte (0.0 to 8.0).
+    Higher values indicate more randomness/information.
+    """
+    if not data:
+        return 0.0
+
+    # Count frequency of each byte value (0-255)
+    byte_counts = Counter(data)
+    data_len = len(data)
+
+    # Calculate Shannon entropy
+    entropy = 0.0
+    for count in byte_counts.values():
+        if count > 0:
+            probability = count / data_len
+            entropy -= probability * math.log2(probability)
+
+    return entropy
+
+def get_oos_blocks_entropy(backing_dev: str, bm_byte_per_bit: int, bitmap_data: bytes) -> dict:
+    """Calculate Shannon entropy for each out-of-sync block.
+
+    Reads blocks from the backing device without placing them in the
+    OS's buffer cache or page cache.
+
+    Returns a dict mapping bit_number to entropy.
+    """
+    entropy_dict = {}
+
+    fd = os.open(backing_dev, os.O_RDONLY | os.O_DIRECT)
+    try:
+        # Create page-aligned buffer using anonymous mmap
+        buffer = mmap.mmap(-1, bm_byte_per_bit)
+        try:
+            for bit_number in iterate_oos_offsets(bm_byte_per_bit, bitmap_data):
+                disk_offset = bit_number * bm_byte_per_bit
+                bytes_read = os.preadv(fd, [buffer], disk_offset)
+                entropy = shannon_entropy(buffer[:bytes_read])
+                entropy_dict[bit_number] = entropy
+        finally:
+            buffer.close()
+    finally:
+        os.close(fd)
+
+    return entropy_dict
+
 def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
     result_json = verify_res(res_json, peers, mbr_only, level2)
     oos_bitmaps = {}
@@ -275,7 +341,12 @@ def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
         if oos_value > 0:
             if host_name in connection_hosts:
                 [peer_name] = connection_hosts - {host_name}
-                oos_bitmaps[connection_hosts] = get_oos_bitmap(res_json, peer_name)
+                oos_bitmap = get_oos_bitmap(res_json, peer_name)
+                oos_bitmaps[connection_hosts] = oos_bitmap
+                backing_dev = backing_dev_res(res_json['name'])
+                entropy_list = get_entropy_list(backing_dev, *oos_bitmap)
+                for bit_number, entropy in entropy_list:
+                    print(f'Bit {bit_number}: entropy {entropy:.2f}')
             else:
                 log(f'TODO Connection {connection_hosts} is remote')
 
