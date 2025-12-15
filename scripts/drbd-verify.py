@@ -21,7 +21,7 @@ def log(*args, **kwargs):
 
 def log_peer_result(peer_result):
     for key in peer_result:
-        log('\r{} out-of-sync: {}'.format(key, peer_result[key]))
+        log(f'\r{key} out-of-sync: {peer_result[key]}')
 
 def get_oos(res_name: str, peer_node_id: int) -> int:
     with subprocess.Popen(['drbdsetup', 'status', res_name, '--json'], stdout=subprocess.PIPE) as p:
@@ -44,7 +44,7 @@ def wait_verify(res_name: str, peer_node_id: int):
                 m_res_name, peer_id, conn_name, percent = m.groups()
                 if m_res_name != res_name or int(peer_id) != peer_node_id:
                     continue
-                log('\r{}-{} {}%'.format(host_name, conn_name, percent), end='', flush=True)
+                log(f'\r{host_name}-{conn_name} {percent}%', end='', flush=True)
                 continue
             m_res_name, peer_id, conn_name, from_state, to_state = m.groups()
             if m_res_name != res_name or int(peer_id) != peer_node_id:
@@ -56,11 +56,11 @@ def wait_verify(res_name: str, peer_node_id: int):
 def verify_peer(res_name: str, peer_json) -> int:
     peer_node_id = peer_json['peer-node-id']
 
-    log('{}-{} start'.format(host_name, peer_json['name']), end='', flush=True)
+    log(f'{host_name}-{peer_json["name"]} start', end='', flush=True)
     subprocess.run(['drbdsetup', 'verify', res_name, str(peer_node_id), '0'])
     wait_verify(res_name, peer_node_id)
     oos = get_oos(res_name, peer_node_id)
-    log('\r{}-{} out-of-sync: {}'.format(host_name, peer_json['name'], oos))
+    log(f'\r{host_name}-{peer_json["name"]} out-of-sync: {oos}')
     return oos
 
 
@@ -70,7 +70,7 @@ def local_mbr_md5(res_name: str) -> str:
     with subprocess.Popen(['drbdsetup', 'show', res_name, '--json'], stdout=subprocess.PIPE) as p:
         show_json = json.load(p.stdout)
     backing_disk = show_json[0]['_this_host']['volumes'][0]['backing-disk']
-    p = subprocess.run(['dd if={} bs=512 count=1 iflag=direct | md5sum'.format(backing_disk)],
+    p = subprocess.run([f'dd if={backing_disk} bs=512 count=1 iflag=direct | md5sum'],
                        shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return p.stdout.decode('utf-8').split()[0]
 
@@ -87,7 +87,7 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
         if mbr_only:
             return result_json
         # local backing disk exists. Run verify.
-        log('Running verify operations for {}, from this host first, then between the remotes'.format(res_name))
+        log(f'Running verify operations for {res_name}, from this host first, then between the remotes')
         for peer_json in res_json['connections']:
             peer_name = peer_json['name']
             if peers and peer_name not in peers:
@@ -95,27 +95,27 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
             peer_disk_state = peer_json['peer_devices'][0]['peer-disk-state']
             if peer_disk_state not in ['Diskless', 'DUnknown']:
                 oos = verify_peer(res_name, peer_json)
-                result_json['oos'][host_name + '-' + peer_name] = oos
+                result_json['oos'][f'{host_name}-{peer_name}'] = oos
                 diskful_peers.append(peer_json)
     else:
-        print('Ignoring {}, because it is Diskless'.format(res_name), file=sys.stderr)
+        print(f'Ignoring {res_name}, because it is Diskless', file=sys.stderr)
         return result_json
 
     if len(diskful_peers) >= 1:
         for i, peer_json in enumerate(diskful_peers):
             peer_name = peer_json['name']
-            args = ['ssh'] + ssh_opts + [peer_name, '/tmp/' + this_prog_name, '--json']
+            args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json']
             args += ['--resource', res_name, '--level2']
             peers = [p['name'] for j, p in enumerate(diskful_peers) if j > i]
             if peers:
                 args.append('--peers')
                 args += peers
-                log('{} [remote]'.format(peer_name), end='', flush=True)
+                log(f'{peer_name} [remote]', end='', flush=True)
             else:
                 if level2:
                     continue
                 args.append('--mbr-only')
-            subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, '{}:/tmp/'.format(peer_name)])
+            subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'])
             with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
                 peer_result = json.load(p.stdout)
                 result_json['oos'].update(peer_result[res_name]['oos'])
@@ -177,7 +177,7 @@ in JSON format."""
                 f.write(json.dumps(result_json, sort_keys=True, indent=4))
             os.rename(result_file_name + '.tmp', result_file_name)
 
-    log('all results as JSON (also in file {}):'.format(result_file_name))
+    log(f'all results as JSON (also in file {result_file_name}):')
     print(json.dumps(result_json, sort_keys=True, indent=4))
     return 0
 
