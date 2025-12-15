@@ -115,12 +115,21 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
                 if level2:
                     continue
                 args.append('--mbr-only')
-            subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'])
-            with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
-                peer_result = json.load(p.stdout)
-                result_json['oos'].update(peer_result[res_name]['oos'])
-                result_json['mbr_md5sums'].update(peer_result[res_name]['mbr_md5sums'])
-                log_peer_result(peer_result[res_name]['oos'])
+            try:
+                subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
+                               check=True)
+                with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
+                    peer_result = json.load(p.stdout)
+                    result_json['oos'].update(peer_result[res_name]['oos'])
+                    result_json['mbr_md5sums'].update(peer_result[res_name]['mbr_md5sums'])
+                    log_peer_result(peer_result[res_name]['oos'])
+            except subprocess.CalledProcessError as e:
+                print(f'\nError: Failed to connect to peer "{peer_name}"', file=sys.stderr)
+                print('This tool requires passwordless SSH access to all peer nodes.', file=sys.stderr)
+                print('Please set up SSH keys and use ssh-agent to enable passwordless login:', file=sys.stderr)
+                print('  1. Generate SSH key: ssh-keygen', file=sys.stderr)
+                print('  2. Copy public key to all peers', file=sys.stderr)
+                sys.exit(10)
 
     return result_json
 
