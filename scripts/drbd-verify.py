@@ -15,6 +15,32 @@ progress_re = re.compile(r'change peer-device name:(\S+) peer-node-id:(\d+) conn
 host_name = os.uname()[1]
 output_json = False
 
+
+class LVMSnapShot:
+    """Context manager for creating and managing LVM snapshots."""
+
+    def __init__(self, backing_dev: str, snapshot_size: str = '1G'):
+        self.backing_dev = backing_dev
+        self.snapshot_size = snapshot_size
+
+        lv_name = os.path.basename(backing_dev)
+        vg_path = os.path.dirname(backing_dev)
+
+        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.snapshot_name = f'{lv_name}_snap_{timestamp}'
+        self.snapshot_path = os.path.join(vg_path, self.snapshot_name)
+
+    def __enter__(self):
+        subprocess.run(['lvcreate', '-s', '-L', self.snapshot_size,
+                       '-n', self.snapshot_name, self.backing_dev],
+                      check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        subprocess.run(['lvremove', '-f', self.snapshot_path],
+                      check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return False
+
 def log(*args, **kwargs):
     if not output_json:
         print(*args, **kwargs)
@@ -65,12 +91,16 @@ def verify_peer(res_name: str, peer_json) -> int:
     return oos
 
 
+def backing_dev_res(res_name: str) -> str:
+    with subprocess.Popen(['drbdsetup', 'show', res_name, '--json'], stdout=subprocess.PIPE) as p:
+        show_json = json.load(p.stdout)
+    return show_json[0]['_this_host']['volumes'][0]['backing-disk']
+
+
 def local_mbr_md5(res_name: str) -> str:
     # Reading from the backing device, since the DRBD device refuses to
     # open when it is primary on another node.
-    with subprocess.Popen(['drbdsetup', 'show', res_name, '--json'], stdout=subprocess.PIPE) as p:
-        show_json = json.load(p.stdout)
-    backing_disk = show_json[0]['_this_host']['volumes'][0]['backing-disk']
+    backing_disk = backing_dev_res(res_name)
     p = subprocess.run([f'dd if={backing_disk} bs=512 count=1 iflag=direct | md5sum'],
                        shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
     return p.stdout.decode('utf-8').split()[0]
@@ -135,6 +165,15 @@ def verify_res(res_json, peers, mbr_only: bool, level2:bool):
 
     return result_json
 
+def process_res(res_json, peers, mbr_only: bool, level2:bool):
+    result_json = verify_res(res_json, peers, mbr_only, level2)
+
+    # Iterate over connections that have OOS values set
+    for connection_key, oos_value in result_json['oos'].items():
+        if oos_value > 0:
+            log(f'Connection {connection_key} has {oos_value} blocks out-of-sync')
+
+    return result_json
 
 def json_key_to_frozenset(oos_dict):
     """Convert OOS dictionary with comma-separated string keys to frozenset keys."""
@@ -201,7 +240,7 @@ in JSON format."""
 
     for res_json in work:
         res_name = res_json['name']
-        res_json = verify_res(res_json, args.peers, args.mbr_only, args.level2)
+        res_json = process_res(res_json, args.peers, args.mbr_only, args.level2)
         if res_json['oos'] or args.level2:
             result_json[res_name] = res_json
         if not args.level2:
