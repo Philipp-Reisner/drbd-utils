@@ -17,6 +17,8 @@ progress_re = re.compile(r'change peer-device name:(\S+) peer-node-id:(\d+) conn
 
 host_name = os.uname()[1]
 output_json = False
+this_prog_path = os.path.realpath(__file__)
+this_prog_name = os.path.basename(this_prog_path)
 
 
 class LVMSnapShot:
@@ -212,8 +214,6 @@ def local_mbr_md5(res_name: str) -> str:
 
 
 def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
-    this_prog_path = os.path.realpath(__file__)
-    this_prog_name = os.path.basename(this_prog_path)
     res_name = res_json['name']
     diskful_peers = []
     result_json = { 'oos': {}, 'mbr_md5sums': {} }
@@ -334,19 +334,34 @@ def get_oos_blocks_entropy(backing_dev: str, bm_byte_per_bit: int, bitmap_data: 
     return entropy_dict
 
 def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
+    res_name = res_json['name']
+    entropy_map = {}
+
     result_json = verify_res(res_json, peers, mbr_only, level2)
-    oos_bitmaps = {}
 
     for connection_hosts, oos_value in result_json['oos'].items():
         if oos_value > 0:
             if host_name in connection_hosts:
                 [peer_name] = connection_hosts - {host_name}
                 oos_bitmap = get_oos_bitmap(res_json, peer_name)
-                oos_bitmaps[connection_hosts] = oos_bitmap
-                backing_dev = backing_dev_res(res_json['name'])
-                entropy_list = get_entropy_list(backing_dev, *oos_bitmap)
-                for bit_number, entropy in entropy_list:
-                    print(f'Bit {bit_number}: entropy {entropy:.2f}')
+                backing_dev = backing_dev_res(res_name)
+                oos_blocks_entropy = get_oos_blocks_entropy(backing_dev, *oos_bitmap)
+                entropy_map[connection_hosts] = { host_name: oos_blocks_entropy }
+
+                args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json']
+                args += ['--resource', res_name, '--entropy-only', '--peers', host_name]
+
+                with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
+                    peer_oos_blocks_entropy = json.load(p.stdout,
+                                                  object_hook=lambda d: {int(k): v for k, v in d.items()})
+
+                entropy_map[connection_hosts][peer_name] = peer_oos_blocks_entropy
+                for bit_number, entropy in oos_blocks_entropy.items():
+                    peer_entropy = peer_oos_blocks_entropy.get(bit_number)
+                    if peer_entropy is not None:
+                        print(f'Bit {bit_number}: {host_name}={entropy:.2f} {peer_name}={peer_entropy:.2f}')
+                    else:
+                        print(f'Bit {bit_number}: {host_name}={entropy:.2f} {peer_name}=N/A')
             else:
                 log(f'TODO Connection {connection_hosts} is remote')
 
@@ -398,12 +413,13 @@ in JSON format."""
                             help='Do not start verify operations, only MBR MD5')
     arg_parser.add_argument('-2', '--level2', dest='level2', action='store_true',
                             help='For internal use, no recursion')
+    arg_parser.add_argument('-e', '--entropy-only', dest='entropy_only', action='store_true',
+                            help='For internal use, no recursion')
     arg_parser.add_argument('-p', '--peers', dest='peers', type=str, nargs='*',
                             help='run verify only to these peers')
     args = arg_parser.parse_args()
     output_json = args.json
 
-    result_file_name = datetime.datetime.now().strftime('drbd-verify-result_%Y-%m-%d_%H%M.json')
     with subprocess.Popen(['drbdsetup', 'status', '--json'], stdout=subprocess.PIPE) as p:
         drbd_status_json = json.load(p.stdout)
 
@@ -415,6 +431,24 @@ in JSON format."""
     else:
         work = drbd_status_json
 
+    if args.entropy_only:
+        if args.res_names is None or len(args.res_names) > 1:
+            print('Naming a resource is mandatory in --entropy-only mode', file=sys.stderr)
+            sys.exit(10)
+        if args.peers is None or len(args.peers) > 1:
+            print('Exactly one peer is necessary in --entropy-only mode', file=sys.stderr)
+            sys.exit(10)
+
+        res_json = work[0]
+        peer_name = args.peers[0]
+        oos_bitmap = get_oos_bitmap(res_json, peer_name)
+        backing_dev = backing_dev_res(res_json['name'])
+        oos_blocks_entropy = get_oos_blocks_entropy(backing_dev, *oos_bitmap)
+
+        print(json.dumps(oos_blocks_entropy))
+        return 0
+
+    result_file_name = datetime.datetime.now().strftime('drbd-verify-result_%Y-%m-%d_%H%M.json')
     for res_json in work:
         res_name = res_json['name']
         res_json = process_res(res_json, args.peers, args.mbr_only, args.level2)
