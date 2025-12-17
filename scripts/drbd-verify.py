@@ -53,7 +53,7 @@ def log(*args, **kwargs):
 def log_peer_result(peer_result: dict):
     for key in peer_result:
         key_str = '-'.join(sorted(key))
-        log(f'\r{key_str} out-of-sync: {peer_result[key]}')
+        log(f'\r {key_str} out-of-sync: {peer_result[key]["value_KiB"]} KiB')
 
 def get_oos(res_name: str, peer_node_id: int) -> int:
     with subprocess.Popen(['drbdsetup', 'status', res_name, '--json'], stdout=subprocess.PIPE) as p:
@@ -76,7 +76,7 @@ def wait_verify(res_name: str, peer_node_id: int) -> None:
                 m_res_name, peer_id, conn_name, percent = m.groups()
                 if m_res_name != res_name or int(peer_id) != peer_node_id:
                     continue
-                log(f'\r{host_name}-{conn_name} {percent}%', end='', flush=True)
+                log(f'\r {host_name}-{conn_name} {percent}%', end='', flush=True)
                 continue
             m_res_name, peer_id, conn_name, from_state, to_state = m.groups()
             if m_res_name != res_name or int(peer_id) != peer_node_id:
@@ -88,11 +88,11 @@ def wait_verify(res_name: str, peer_node_id: int) -> None:
 def verify_peer(res_name: str, peer_json: dict) -> int:
     peer_node_id = peer_json['peer-node-id']
 
-    log(f'{host_name}-{peer_json["name"]} start', end='', flush=True)
+    log(f' {host_name}-{peer_json["name"]} start', end='', flush=True)
     subprocess.run(['drbdsetup', 'verify', res_name, str(peer_node_id), '0'])
     wait_verify(res_name, peer_node_id)
     oos = get_oos(res_name, peer_node_id)
-    log(f'\r{host_name}-{peer_json["name"]} out-of-sync: {oos}')
+    log(f'\r {host_name}-{peer_json["name"]} out-of-sync: {oos} KiB')
     return oos
 
 
@@ -231,7 +231,7 @@ def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
             peer_disk_state = peer_json['peer_devices'][0]['peer-disk-state']
             if peer_disk_state not in ['Diskless', 'DUnknown']:
                 oos = verify_peer(res_name, peer_json)
-                result_json['oos'][frozenset([host_name, peer_name])] = {'value': oos}
+                result_json['oos'][frozenset([host_name, peer_name])] = {'value_KiB': oos}
                 diskful_peers.append(peer_json)
     else:
         print(f'Ignoring {res_name}, because it is Diskless', file=sys.stderr)
@@ -246,7 +246,7 @@ def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
             if peers:
                 args.append('--peers')
                 args += peers
-                log(f'{peer_name} [remote]', end='', flush=True)
+                log(f' {peer_name} [remote]', end='', flush=True)
             else:
                 if level2:
                     continue
@@ -340,9 +340,10 @@ def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
     result_json = verify_res(res_json, peers, mbr_only, level2)
 
     for connection_hosts, oos_dict in result_json['oos'].items():
-        if oos_dict['value'] > 0:
+        if oos_dict['value_KiB'] > 0:
             if host_name in connection_hosts:
                 [peer_name] = connection_hosts - {host_name}
+                log(f' Calculating entropy for all out-of-sync blocks {host_name}-{peer_name}',end='', flush=True)
                 oos_bitmap = get_oos_bitmap(res_json, peer_name)
                 backing_dev = backing_dev_res(res_name)
                 oos_blocks_entropy = get_oos_blocks_entropy(backing_dev, *oos_bitmap)
@@ -374,8 +375,9 @@ def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
                 log(f' {peer_name} has higher entropy for {peer_higher*bm_kbyte_per_bit} KiB')
                 result_json['oos'][connection_hosts][f'{host_name} higher'] = local_higher
                 result_json['oos'][connection_hosts][f'{peer_name} higher'] = peer_higher
+                result_json['oos'][connection_hosts][f'block_size'] = bm_byte_per_bit
             else:
-                log(f'TODO Connection {connection_hosts} is remote')
+                log(f' TODO Connection {connection_hosts} is remote')
 
     return result_json
 
