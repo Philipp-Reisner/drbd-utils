@@ -318,6 +318,23 @@ def get_oos_blocks_entropy(backing_dev: str, bm_byte_per_bit: int, bitmap_data: 
 
     return entropy_dict
 
+def fetch_peer_entropy(peer_name: str, res_name: str, target_peer: str) -> dict:
+    """Fetch OOS block entropy from a remote peer via SSH.
+
+    Args:
+        peer_name: The peer to SSH into
+        res_name: The resource name
+        target_peer: The peer to calculate entropy for
+
+    Returns:
+        Dictionary mapping bit_number to entropy value
+    """
+    args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json']
+    args += ['--resource', res_name, '--entropy-only', '--peers', target_peer]
+
+    with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
+        return json.load(p.stdout, object_hook=lambda d: {int(k): v for k, v in d.items()})
+
 def process_res(res_json: dict, peers, level2: bool) -> dict:
     res_name = res_json['name']
     entropy_map = {}
@@ -334,13 +351,7 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
                 oos_blocks_entropy = get_oos_blocks_entropy(backing_dev, *oos_bitmap)
                 entropy_map[connection_hosts] = { host_name: oos_blocks_entropy }
 
-                args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json']
-                args += ['--resource', res_name, '--entropy-only', '--peers', host_name]
-
-                with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
-                    peer_oos_blocks_entropy = json.load(p.stdout,
-                                                  object_hook=lambda d: {int(k): v for k, v in d.items()})
-
+                peer_oos_blocks_entropy = fetch_peer_entropy(peer_name, res_name, host_name)
                 entropy_map[connection_hosts][peer_name] = peer_oos_blocks_entropy
 
                 # Count entropy differences
@@ -364,7 +375,28 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
                 result_json['oos'][connection_hosts][f'{peer_name} higher'] = peer_higher
                 result_json['oos'][connection_hosts][f'block_size'] = bm_byte_per_bit
             else:
-                log(f' TODO Connection {connection_hosts} is remote')
+                [peer_name1, peer_name2] = sorted(connection_hosts)
+                log(f' Calculating entropy for remote connection {peer_name1}-{peer_name2}', end='', flush=True)
+
+                peer1_oos_blocks_entropy = fetch_peer_entropy(peer_name1, res_name, peer_name2)
+                peer2_oos_blocks_entropy = fetch_peer_entropy(peer_name2, res_name, peer_name1)
+
+                peer1_higher = 0
+                peer2_higher = 0
+
+                for bit_number, entropy in peer1_oos_blocks_entropy.items():
+                    peer2_entropy = peer2_oos_blocks_entropy.get(bit_number)
+                    if peer2_entropy is not None:
+                        if entropy > peer2_entropy:
+                            peer1_higher += 1
+                        elif peer2_entropy > entropy:
+                            peer2_higher += 1
+
+                log(f'\r {peer_name1} has higher entropy for {peer1_higher} blocks\x1b[K')
+                log(f' {peer_name2} has higher entropy for {peer2_higher} blocks')
+
+                result_json['oos'][connection_hosts][f'{peer_name1} higher'] = peer1_higher
+                result_json['oos'][connection_hosts][f'{peer_name2} higher'] = peer2_higher
 
     return result_json
 
