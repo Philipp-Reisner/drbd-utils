@@ -204,24 +204,12 @@ def get_oos_bitmap(res_json: dict, peer: str) -> tuple:
     return (bm_byte_per_bit, bitmap_data)
 
 
-def local_mbr_md5(res_name: str) -> str:
-    # Reading from the backing device, since the DRBD device refuses to
-    # open when it is primary on another node.
-    backing_disk = backing_dev_res(res_name)
-    p = subprocess.run([f'dd if={backing_disk} bs=512 count=1 iflag=direct | md5sum'],
-                       shell=True, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-    return p.stdout.decode('utf-8').split()[0]
-
-
-def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
+def verify_res(res_json: dict, peers, level2: bool) -> dict:
     res_name = res_json['name']
     diskful_peers = []
-    result_json = { 'oos': {}, 'mbr_md5sums': {} }
+    result_json = { 'oos': {} }
 
     if res_json['devices'][0]['disk-state'] != 'Diskless':
-        result_json['mbr_md5sums'][host_name] = local_mbr_md5(res_name)
-        if mbr_only:
-            return result_json
         # local backing disk exists. Run verify.
         log(f'Running verify operations for {res_name}, from this host first, then between the remotes')
         for peer_json in res_json['connections']:
@@ -248,9 +236,7 @@ def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
                 args += peers
                 log(f' {peer_name} [remote]', end='', flush=True)
             else:
-                if level2:
-                    continue
-                args.append('--mbr-only')
+                continue
             try:
                 subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
                                check=True)
@@ -258,7 +244,6 @@ def verify_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
                     peer_result = json.load(p.stdout)
                     oos_update = json_key_to_frozenset(peer_result[res_name]['oos'])
                     result_json['oos'].update(oos_update)
-                    result_json['mbr_md5sums'].update(peer_result[res_name]['mbr_md5sums'])
                     log_peer_result(oos_update)
             except subprocess.CalledProcessError as e:
                 print(f'\nError: Failed to connect to peer "{peer_name}"', file=sys.stderr)
@@ -333,11 +318,11 @@ def get_oos_blocks_entropy(backing_dev: str, bm_byte_per_bit: int, bitmap_data: 
 
     return entropy_dict
 
-def process_res(res_json: dict, peers, mbr_only: bool, level2: bool) -> dict:
+def process_res(res_json: dict, peers, level2: bool) -> dict:
     res_name = res_json['name']
     entropy_map = {}
 
-    result_json = verify_res(res_json, peers, mbr_only, level2)
+    result_json = verify_res(res_json, peers, level2)
 
     for connection_hosts, oos_dict in result_json['oos'].items():
         if oos_dict['value_KiB'] > 0:
@@ -425,8 +410,6 @@ in JSON format."""
                             help='only output json, suspress progress output')
     arg_parser.add_argument('-r', '--resource', dest='res_names', type=str, nargs='*',
                             help='Opereate only on the specified resource')
-    arg_parser.add_argument('-b', '--mbr-only', dest='mbr_only', action='store_true',
-                            help='Do not start verify operations, only MBR MD5')
     arg_parser.add_argument('-2', '--level2', dest='level2', action='store_true',
                             help='For internal use, no recursion')
     arg_parser.add_argument('-e', '--entropy-only', dest='entropy_only', action='store_true',
@@ -467,7 +450,7 @@ in JSON format."""
     result_file_name = datetime.datetime.now().strftime('drbd-verify-result_%Y-%m-%d_%H%M.json')
     for res_json in work:
         res_name = res_json['name']
-        res_json = process_res(res_json, args.peers, args.mbr_only, args.level2)
+        res_json = process_res(res_json, args.peers, args.level2)
         if res_json['oos'] or args.level2:
             result_json[res_name] = res_json
         if not args.level2:
