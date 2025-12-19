@@ -55,6 +55,39 @@ def log_peer_result(peer_result: dict):
         key_str = '-'.join(sorted(key))
         log(f'\r {key_str} out-of-sync: {peer_result[key]["value_KiB"]} KiB')
 
+def run_remote_script(peer_name: str, script_args: list, copy_script: bool = False,
+                     json_object_hook=None) -> dict:
+    """Run this script on a remote peer via SSH and return JSON result.
+
+    Args:
+        peer_name: The peer hostname to SSH into
+        script_args: Arguments to pass to the remote script (--json is added automatically)
+        copy_script: Whether to copy the script to the remote host first via SCP
+        json_object_hook: Optional object_hook for json.load()
+
+    Returns:
+        Parsed JSON output from the remote script
+    """
+    try:
+        if copy_script:
+            subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
+                          check=True)
+
+        args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json'] + script_args
+
+        with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
+            if json_object_hook:
+                return json.load(p.stdout, object_hook=json_object_hook)
+            else:
+                return json.load(p.stdout)
+    except subprocess.CalledProcessError as e:
+        print(f'\nError: Failed to connect to peer "{peer_name}"', file=sys.stderr)
+        print('This tool requires passwordless SSH access to all peer nodes.', file=sys.stderr)
+        print('Please set up SSH keys and use ssh-agent to enable passwordless login:', file=sys.stderr)
+        print('  1. Generate SSH key: ssh-keygen', file=sys.stderr)
+        print('  2. Copy public key to all peers', file=sys.stderr)
+        sys.exit(10)
+
 def get_oos(res_name: str, peer_node_id: int) -> int:
     with subprocess.Popen(['drbdsetup', 'status', res_name, '--json'], stdout=subprocess.PIPE) as p:
         res_status_json = json.load(p.stdout)
@@ -228,30 +261,17 @@ def verify_res(res_json: dict, peers, level2: bool) -> dict:
     if len(diskful_peers) >= 1:
         for i, peer_json in enumerate(diskful_peers):
             peer_name = peer_json['name']
-            args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json']
-            args += ['--resource', res_name, '--level2']
             peers = [p['name'] for j, p in enumerate(diskful_peers) if j > i]
-            if peers:
-                args.append('--peers')
-                args += peers
-                log(f' {peer_name} [remote]', end='', flush=True)
-            else:
+            if not peers:
                 continue
-            try:
-                subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
-                               check=True)
-                with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
-                    peer_result = json.load(p.stdout)
-                    oos_update = json_key_to_frozenset(peer_result[res_name]['oos'])
-                    result_json['oos'].update(oos_update)
-                    log_peer_result(oos_update)
-            except subprocess.CalledProcessError as e:
-                print(f'\nError: Failed to connect to peer "{peer_name}"', file=sys.stderr)
-                print('This tool requires passwordless SSH access to all peer nodes.', file=sys.stderr)
-                print('Please set up SSH keys and use ssh-agent to enable passwordless login:', file=sys.stderr)
-                print('  1. Generate SSH key: ssh-keygen', file=sys.stderr)
-                print('  2. Copy public key to all peers', file=sys.stderr)
-                sys.exit(10)
+
+            script_args = ['--resource', res_name, '--level2', '--peers'] + peers
+            log(f' {peer_name} [remote]', end='', flush=True)
+
+            peer_result = run_remote_script(peer_name, script_args, copy_script=True)
+            oos_update = json_key_to_frozenset(peer_result[res_name]['oos'])
+            result_json['oos'].update(oos_update)
+            log_peer_result(oos_update)
 
     return result_json
 
@@ -329,11 +349,9 @@ def fetch_peer_entropy(peer_name: str, res_name: str, target_peer: str) -> dict:
     Returns:
         Dictionary mapping bit_number to entropy value
     """
-    args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json']
-    args += ['--resource', res_name, '--entropy-only', '--peers', target_peer]
-
-    with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
-        return json.load(p.stdout, object_hook=lambda d: {int(k): v for k, v in d.items()})
+    script_args = ['--resource', res_name, '--entropy-only', '--peers', target_peer]
+    return run_remote_script(peer_name, script_args, copy_script=False,
+                           json_object_hook=lambda d: {int(k): v for k, v in d.items()})
 
 def process_res(res_json: dict, peers, level2: bool) -> dict:
     res_name = res_json['name']
