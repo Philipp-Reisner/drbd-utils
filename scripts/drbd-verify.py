@@ -9,7 +9,12 @@ import re
 import os
 import math
 import mmap
+import shutil
+import tempfile
+import fcntl
+import struct
 from collections import Counter
+from typing import Optional
 
 ssh_opts = ['-oStrictHostKeyChecking=no']
 events_re = re.compile(r'change peer-device name:(\S+) peer-node-id:(\d+) conn-name:(\S+) volume:0 replication:(\w+)->(\w+)')
@@ -19,6 +24,25 @@ host_name = os.uname()[1]
 output_json = False
 this_prog_path = os.path.realpath(__file__)
 this_prog_name = os.path.basename(this_prog_path)
+
+REQUIRED_TOOLS = ['kpartx', 'blkid', 'drbdsetup', 'drbdmeta', 'lvcreate', 'lvremove',
+                  'mount', 'umount', 'ssh', 'scp', 'mktemp']
+
+
+def check_required_tools() -> None:
+    """Check that all required external tools are available.
+
+    Exits with error message if any tool is missing.
+    """
+    missing = []
+    for tool in REQUIRED_TOOLS:
+        if shutil.which(tool) is None:
+            missing.append(tool)
+
+    if missing:
+        print(f'Error: Required tools not found: {", ".join(missing)}', file=sys.stderr)
+        print('Please install the missing tools and try again.', file=sys.stderr)
+        sys.exit(1)
 
 
 class LVMSnapShot:
@@ -467,6 +491,8 @@ in JSON format."""
                             help='run verify only to these peers')
     args = arg_parser.parse_args()
     output_json = args.json
+
+    check_required_tools()
 
     with subprocess.Popen(['drbdsetup', 'status', '--json'], stdout=subprocess.PIPE) as p:
         drbd_status_json = json.load(p.stdout)
