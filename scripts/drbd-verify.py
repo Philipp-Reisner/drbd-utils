@@ -17,8 +17,10 @@ from collections import Counter
 from typing import Optional
 
 ssh_opts = ['-oStrictHostKeyChecking=no']
-events_re = re.compile(r'change peer-device name:(\S+) peer-node-id:(\d+) conn-name:(\S+) volume:0 replication:(\w+)->(\w+)')
-progress_re = re.compile(r'change peer-device name:(\S+) peer-node-id:(\d+) conn-name:(\S+) volume:0 done:(\d+\.\d+)')
+events_re = re.compile(
+    r'change peer-device name:(\S+) peer-node-id:(\d+) conn-name:(\S+) volume:0 replication:(\w+)->(\w+)')
+progress_re = re.compile(
+    r'change peer-device name:(\S+) peer-node-id:(\d+) conn-name:(\S+) volume:0 done:(\d+\.\d+)')
 
 host_name = os.uname()[1]
 output_json = False
@@ -60,27 +62,114 @@ class LVMSnapShot:
         self.snapshot_path = os.path.join(vg_path, self.snapshot_name)
 
     def __enter__(self) -> 'LVMSnapShot':
-        subprocess.run(['lvcreate', '-s', '-L', self.snapshot_size,
-                       '-n', self.snapshot_name, self.backing_dev],
-                      check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ['lvcreate', '-s', '-L', self.snapshot_size,
+             '-n', self.snapshot_name, self.backing_dev],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        subprocess.run(['lvremove', '-f', self.snapshot_path],
-                      check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ['lvremove', '-f', self.snapshot_path],
+            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return False
+
+
+class KpartxMappings:
+    """Context manager for creating and managing kpartx partition mappings."""
+
+    # Pattern to parse kpartx output lines like:
+    # add map drbdpool-snap1p1 (253:10): 0 4096 linear 253:9 2048
+    kpartx_re = re.compile(r'add map (\S+) \(\d+:\d+\): \d+ (\d+) linear \d+:\d+ (\d+)')
+
+    def __init__(self, device_path: str):
+        self.device_path = device_path
+        self.partitions = {}  # name -> {start_sector, length_sectors, fstype, dev_path}
+        self.has_partitions = False
+
+    def __enter__(self) -> 'KpartxMappings':
+        result = subprocess.run(
+            ['kpartx', '-av', self.device_path],
+            capture_output=True, text=True)
+        # kpartx may output warnings to stderr but still succeed
+        # Parse stdout for partition mappings
+        for line in result.stdout.splitlines():
+            match = self.kpartx_re.match(line)
+            if match:
+                name = match.group(1)
+                length_sectors = int(match.group(2))
+                start_sector = int(match.group(3))
+                dev_path = f'/dev/mapper/{name}'
+
+                self.partitions[name] = {
+                    'start_sector': start_sector,
+                    'length_sectors': length_sectors,
+                    'dev_path': dev_path,
+                    'fstype': None
+                }
+                self.has_partitions = True
+
+        # Get filesystem types for each partition using blkid
+        for name, part_info in self.partitions.items():
+            try:
+                blkid_result = subprocess.run(
+                    ['blkid', part_info['dev_path']],
+                    capture_output=True, text=True)
+                if blkid_result.returncode == 0:
+                    # Parse TYPE="..." from blkid output
+                    type_match = re.search(r'TYPE="([^"]+)"', blkid_result.stdout)
+                    if type_match:
+                        part_info['fstype'] = type_match.group(1)
+            except subprocess.CalledProcessError:
+                pass  # fstype remains None
+
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if self.has_partitions:
+            subprocess.run(
+                ['kpartx', '-dv', self.device_path],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return False
+
+    def get_partition_for_offset(self, byte_offset: int, block_size: int) -> Optional[str]:
+        """Find which partition contains the given byte range.
+
+        Args:
+            byte_offset: Start offset in bytes
+            block_size: Size of the block in bytes
+
+        Returns:
+            Partition name if the block overlaps with a partition, None otherwise.
+        """
+        # Convert byte offset to sectors (512 bytes per sector)
+        block_start_sector = byte_offset // 512
+        block_end_sector = (byte_offset + block_size - 1) // 512
+
+        for name, part_info in self.partitions.items():
+            part_start = part_info['start_sector']
+            part_end = part_start + part_info['length_sectors'] - 1
+
+            # Check for overlap
+            if block_start_sector <= part_end and block_end_sector >= part_start:
+                return name
+
+        return None
+
 
 def log(*args, **kwargs):
     if not output_json:
         print(*args, **kwargs)
+
 
 def log_peer_result(peer_result: dict):
     for key in peer_result:
         key_str = '-'.join(sorted(key))
         log(f'\r {key_str} out-of-sync: {peer_result[key]["value_KiB"]} KiB')
 
+
 def run_remote_script(peer_name: str, script_args: list, copy_script: bool = False,
-                     json_object_hook=None) -> dict:
+                      json_object_hook=None) -> dict:
     """Run this script on a remote peer via SSH and return JSON result.
 
     Args:
@@ -94,8 +183,9 @@ def run_remote_script(peer_name: str, script_args: list, copy_script: bool = Fal
     """
     try:
         if copy_script:
-            subprocess.run(['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
-                          check=True)
+            subprocess.run(
+                ['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
+                check=True)
 
         args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json'] + script_args
 
@@ -104,13 +194,14 @@ def run_remote_script(peer_name: str, script_args: list, copy_script: bool = Fal
                 return json.load(p.stdout, object_hook=json_object_hook)
             else:
                 return json.load(p.stdout)
-    except subprocess.CalledProcessError as e:
+    except subprocess.CalledProcessError:
         print(f'\nError: Failed to connect to peer "{peer_name}"', file=sys.stderr)
         print('This tool requires passwordless SSH access to all peer nodes.', file=sys.stderr)
         print('Please set up SSH keys and use ssh-agent to enable passwordless login:', file=sys.stderr)
         print('  1. Generate SSH key: ssh-keygen', file=sys.stderr)
         print('  2. Copy public key to all peers', file=sys.stderr)
         sys.exit(10)
+
 
 def get_oos(res_name: str, peer_node_id: int) -> int:
     with subprocess.Popen(['drbdsetup', 'status', res_name, '--json'], stdout=subprocess.PIPE) as p:
@@ -237,26 +328,31 @@ def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
     return (bm_byte_per_bit, bytes(result))
 
 
-def get_oos_bitmap(res_json: dict, peer: str) -> tuple:
+def get_oos_bitmap(res_json: dict, peer: str, snapshot_path: str) -> tuple:
     """Get the out-of-sync bitmap for a specific peer.
 
-    Creates an LVM snapshot of the backing device, dumps DRBD metadata,
-    and extracts the bitmap for the specified peer.
-    """
-    res_name = res_json['name']
-    backing_dev = backing_dev_res(res_name)
+    Dumps DRBD metadata from the given snapshot and extracts the bitmap
+    for the specified peer.
 
+    Args:
+        res_json: Resource JSON from drbdsetup status
+        peer: Peer name to get bitmap for
+        snapshot_path: Path to the LVM snapshot device
+
+    Returns:
+        Tuple of (bm_byte_per_bit, bitmap_data)
+    """
     [peer_node_id] = [conn['peer-node-id'] for conn in res_json['connections'] if conn['name'] == peer]
 
-    with LVMSnapShot(backing_dev) as snapshot:
-        with subprocess.Popen(['drbdmeta', '0', 'v09', snapshot.snapshot_path, 'internal', 'dump-md', '--force'],
-                             stdout=subprocess.PIPE,
-                             stderr=subprocess.PIPE) as proc:
-            bm_byte_per_bit, bitmap_data = parse_bitmap_for_peer(proc.stdout, peer_node_id)
+    with subprocess.Popen(
+            ['drbdmeta', '0', 'v09', snapshot_path, 'internal', 'dump-md', '--force'],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE) as proc:
+        bm_byte_per_bit, bitmap_data = parse_bitmap_for_peer(proc.stdout, peer_node_id)
 
-            proc.wait()
-            if proc.returncode != 0:
-                raise subprocess.CalledProcessError(proc.returncode, proc.args)
+        proc.wait()
+        if proc.returncode != 0:
+            raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
     return (bm_byte_per_bit, bitmap_data)
 
@@ -264,7 +360,7 @@ def get_oos_bitmap(res_json: dict, peer: str) -> tuple:
 def verify_res(res_json: dict, peers, level2: bool) -> dict:
     res_name = res_json['name']
     diskful_peers = []
-    result_json = { 'oos': {} }
+    result_json = {'oos': {}}
 
     if res_json['devices'][0]['disk-state'] != 'Diskless':
         # local backing disk exists. Run verify.
@@ -299,6 +395,7 @@ def verify_res(res_json: dict, peers, level2: bool) -> dict:
 
     return result_json
 
+
 def iterate_oos_offsets(bm_byte_per_bit: int, bitmap_data: bytes):
     """Yield disk offsets (in bytes) for each set bit in the bitmap."""
     for byte_offset in range(0, len(bitmap_data), 8):
@@ -312,6 +409,7 @@ def iterate_oos_offsets(bm_byte_per_bit: int, bitmap_data: bytes):
             if value & (1 << bit_pos):
                 bit_number = (byte_offset // 8) * 64 + bit_pos
                 yield bit_number
+
 
 def shannon_entropy(data: bytes) -> float:
     """Calculate Shannon entropy of binary data.
@@ -334,6 +432,7 @@ def shannon_entropy(data: bytes) -> float:
             entropy -= probability * math.log2(probability)
 
     return entropy
+
 
 def get_oos_blocks_entropy(backing_dev: str, bm_byte_per_bit: int, bitmap_data: bytes) -> dict:
     """Calculate Shannon entropy for each out-of-sync block.
@@ -362,6 +461,7 @@ def get_oos_blocks_entropy(backing_dev: str, bm_byte_per_bit: int, bitmap_data: 
 
     return entropy_dict
 
+
 def fetch_peer_entropy(peer_name: str, res_name: str, target_peer: str) -> dict:
     """Fetch OOS block entropy from a remote peer via SSH.
 
@@ -374,8 +474,585 @@ def fetch_peer_entropy(peer_name: str, res_name: str, target_peer: str) -> dict:
         Dictionary mapping bit_number to entropy value
     """
     script_args = ['--resource', res_name, '--entropy-only', '--peers', target_peer]
-    return run_remote_script(peer_name, script_args, copy_script=False,
-                           json_object_hook=lambda d: {int(k): v for k, v in d.items()})
+    return run_remote_script(
+        peer_name, script_args, copy_script=True,
+        json_object_hook=lambda d: {int(k): v for k, v in d.items()})
+
+
+class DatasetTransitivityError(Exception):
+    """Raised when OOS values violate transitivity requirements."""
+    pass
+
+
+class PartitionMount:
+    """Context manager for mounting a partition read-only."""
+
+    def __init__(self, device_path: str, fstype: str):
+        self.device_path = device_path
+        self.fstype = fstype
+        self.mountpoint = None
+
+    def __enter__(self) -> 'PartitionMount':
+        self.mountpoint = tempfile.mkdtemp(prefix='drbd-verify-mount-')
+
+        # Build mount options
+        mount_opts = ['ro']
+        if self.fstype == 'xfs':
+            mount_opts.append('nouuid')
+
+        try:
+            subprocess.run(
+                ['mount', '-t', self.fstype, '-o', ','.join(mount_opts),
+                 self.device_path, self.mountpoint],
+                check=True, capture_output=True)
+        except subprocess.CalledProcessError:
+            os.rmdir(self.mountpoint)
+            self.mountpoint = None
+            raise
+
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if self.mountpoint:
+            subprocess.run(
+                ['umount', self.mountpoint],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            try:
+                os.rmdir(self.mountpoint)
+            except OSError:
+                pass
+        return False
+
+
+# FS_IOC_GETFSMAP ioctl constants
+FS_IOC_GETFSMAP = 0xc0506033  # Linux ioctl number for GETFSMAP
+
+# FSMAP structure sizes
+FSMAP_HEAD_SIZE = 56  # sizeof(struct fsmap_head)
+FSMAP_SIZE = 48       # sizeof(struct fsmap)
+
+
+def pack_fsmap_head(keys_start: tuple, keys_end: tuple, count: int) -> bytes:
+    """Pack fsmap_head structure for ioctl call.
+
+    Args:
+        keys_start: (device, block, owner, offset, flags) tuple for range start
+        keys_end: (device, block, owner, offset, flags) tuple for range end
+        count: Maximum number of entries to return
+
+    Returns:
+        Packed bytes for fsmap_head structure
+    """
+    # struct fsmap_head {
+    #     __u32 fmh_iflags;       // input flags
+    #     __u32 fmh_oflags;       // output flags
+    #     __u32 fmh_count;        // # of entries in array
+    #     __u32 fmh_entries;      // # of entries filled in
+    #     __u64 fmh_reserved[6];  // reserved for future use
+    #     struct fsmap fmh_keys[2]; // low and high keys for query
+    #     struct fsmap fmh_recs[]; // output records
+    # }
+    # struct fsmap {
+    #     __u32 fmr_device;       // device id
+    #     __u32 fmr_flags;        // mapping flags
+    #     __u64 fmr_physical;     // device offset
+    #     __u64 fmr_owner;        // owner id (inode)
+    #     __u64 fmr_offset;       // file offset
+    #     __u64 fmr_length;       // length of mapping
+    #     __u64 fmr_reserved[3];  // reserved for future use
+    # }
+
+    header = struct.pack(
+        '<IIII6Q',
+        0,       # fmh_iflags
+        0,       # fmh_oflags
+        count,   # fmh_count
+        0,       # fmh_entries
+        0, 0, 0, 0, 0, 0)  # fmh_reserved
+
+    # Pack the two key structures
+    key_low = struct.pack(
+        '<II4Q3Q',
+        keys_start[0],  # fmr_device
+        keys_start[4],  # fmr_flags
+        keys_start[1],  # fmr_physical
+        keys_start[2],  # fmr_owner
+        keys_start[3],  # fmr_offset
+        0,              # fmr_length
+        0, 0, 0)        # fmr_reserved
+
+    key_high = struct.pack(
+        '<II4Q3Q',
+        keys_end[0],   # fmr_device
+        keys_end[4],   # fmr_flags
+        keys_end[1],   # fmr_physical
+        keys_end[2],   # fmr_owner
+        keys_end[3],   # fmr_offset
+        0,             # fmr_length
+        0, 0, 0)       # fmr_reserved
+
+    return header + key_low + key_high
+
+
+def unpack_fsmap_head(data: bytes) -> tuple:
+    """Unpack fsmap_head structure from ioctl result.
+
+    Returns:
+        Tuple of (oflags, entries, records_list)
+    """
+    iflags, oflags, count, entries = struct.unpack_from('<IIII', data, 0)
+    # Skip reserved and keys, go to records
+    records_offset = FSMAP_HEAD_SIZE + 2 * FSMAP_SIZE
+    records = []
+
+    for i in range(entries):
+        offset = records_offset + i * FSMAP_SIZE
+        device, flags, physical, owner, file_offset, length = struct.unpack_from(
+            '<II4Q', data, offset)[:6]
+        records.append({
+            'device': device,
+            'flags': flags,
+            'physical': physical,
+            'owner': owner,
+            'offset': file_offset,
+            'length': length
+        })
+
+    return (oflags, entries, records)
+
+
+def get_fsmap_for_range(fd: int, start_block: int, end_block: int) -> list:
+    """Get filesystem mapping for a physical block range using FS_IOC_GETFSMAP.
+
+    Args:
+        fd: File descriptor for the mounted filesystem
+        start_block: Start physical block offset
+        end_block: End physical block offset
+
+    Returns:
+        List of mapping records, or empty list if ioctl not supported
+    """
+    max_entries = 1024
+    # keys: (device, block, owner, offset, flags)
+    keys_start = (0, start_block, 0, 0, 0)
+    keys_end = (0xffffffff, end_block, 0xffffffffffffffff, 0xffffffffffffffff, 0xffffffff)
+
+    buffer_size = FSMAP_HEAD_SIZE + 2 * FSMAP_SIZE + max_entries * FSMAP_SIZE
+    buffer = bytearray(buffer_size)
+
+    head = pack_fsmap_head(keys_start, keys_end, max_entries)
+    buffer[:len(head)] = head
+
+    try:
+        fcntl.ioctl(fd, FS_IOC_GETFSMAP, buffer)
+        _, entries, records = unpack_fsmap_head(bytes(buffer))
+        return records
+    except OSError:
+        return None  # ioctl not supported
+
+
+# FIEMAP ioctl constants
+FS_IOC_FIEMAP = 0xc020660b  # Linux ioctl for FIEMAP
+FIEMAP_FLAG_SYNC = 0x00000001
+FIEMAP_EXTENT_LAST = 0x00000001
+
+
+def get_file_extents(filepath: str) -> list:
+    """Get physical extents for a file using FIEMAP ioctl.
+
+    Args:
+        filepath: Path to the file
+
+    Returns:
+        List of (physical_start, physical_end, logical_start, length) tuples
+    """
+    # struct fiemap {
+    #     __u64 fm_start;         // logical offset to start
+    #     __u64 fm_length;        // logical length of mapping
+    #     __u32 fm_flags;         // flags
+    #     __u32 fm_mapped_extents; // number of extents
+    #     __u32 fm_extent_count;  // size of extent array
+    #     __u32 fm_reserved;
+    #     struct fiemap_extent fm_extents[0];
+    # }
+    # struct fiemap_extent {
+    #     __u64 fe_logical;       // logical offset
+    #     __u64 fe_physical;      // physical offset
+    #     __u64 fe_length;        // length in bytes
+    #     __u64 fe_reserved64[2];
+    #     __u32 fe_flags;
+    #     __u32 fe_reserved[3];
+    # }
+
+    extents = []
+    max_extents = 256
+    extent_size = 56  # sizeof(struct fiemap_extent)
+    header_size = 32  # sizeof(struct fiemap) without extents
+
+    try:
+        fd = os.open(filepath, os.O_RDONLY)
+        try:
+            fm_start = 0
+            while True:
+                buffer_size = header_size + max_extents * extent_size
+                buffer = bytearray(buffer_size)
+
+                # Pack fiemap header
+                struct.pack_into(
+                    '<QQIIII', buffer, 0,
+                    fm_start,            # fm_start
+                    0xffffffffffffffff,  # fm_length (max)
+                    FIEMAP_FLAG_SYNC,    # fm_flags
+                    0,                   # fm_mapped_extents
+                    max_extents,         # fm_extent_count
+                    0)                   # fm_reserved
+
+                fcntl.ioctl(fd, FS_IOC_FIEMAP, buffer)
+
+                # Unpack results
+                _, _, _, mapped_extents, _, _ = struct.unpack_from('<QQIIII', buffer, 0)
+
+                if mapped_extents == 0:
+                    break
+
+                last_extent = False
+                for i in range(mapped_extents):
+                    offset = header_size + i * extent_size
+                    logical, physical, length = struct.unpack_from('<QQQ', buffer, offset)
+                    flags = struct.unpack_from('<I', buffer, offset + 40)[0]
+
+                    extents.append((physical, physical + length, logical, length))
+
+                    if flags & FIEMAP_EXTENT_LAST:
+                        last_extent = True
+                        break
+
+                    fm_start = logical + length
+
+                if last_extent:
+                    break
+
+        finally:
+            os.close(fd)
+    except (OSError, IOError):
+        pass
+
+    return extents
+
+
+def find_affected_files_forward(mountpoint: str, oos_blocks: list, bm_byte_per_bit: int) -> set:
+    """Find files affected by OOS blocks using forward mapping (FIEMAP).
+
+    Walks the filesystem and checks each file's extents against OOS blocks.
+
+    Args:
+        mountpoint: Mount point of the filesystem
+        oos_blocks: List of bit numbers for OOS blocks
+        bm_byte_per_bit: Bytes per bitmap bit
+
+    Returns:
+        Set of affected file paths (relative to mountpoint)
+    """
+    affected_files = set()
+
+    # Convert OOS blocks to physical byte ranges
+    oos_ranges = []
+    for bit_number in oos_blocks:
+        start = bit_number * bm_byte_per_bit
+        end = start + bm_byte_per_bit
+        oos_ranges.append((start, end))
+
+    # Walk the filesystem
+    for root, dirs, files in os.walk(mountpoint):
+        for filename in files:
+            filepath = os.path.join(root, filename)
+            try:
+                extents = get_file_extents(filepath)
+                for phys_start, phys_end, _, _ in extents:
+                    for oos_start, oos_end in oos_ranges:
+                        # Check for overlap
+                        if phys_start < oos_end and phys_end > oos_start:
+                            rel_path = os.path.relpath(filepath, mountpoint)
+                            affected_files.add(rel_path)
+                            break
+                    else:
+                        continue
+                    break
+            except (OSError, IOError):
+                continue
+
+    return affected_files
+
+
+def find_affected_files_reverse(mountpoint: str, oos_blocks: list, bm_byte_per_bit: int) -> Optional[set]:
+    """Find files affected by OOS blocks using reverse mapping (FS_IOC_GETFSMAP).
+
+    Args:
+        mountpoint: Mount point of the filesystem
+        oos_blocks: List of bit numbers for OOS blocks
+        bm_byte_per_bit: Bytes per bitmap bit
+
+    Returns:
+        Set of affected file paths, or None if reverse mapping not supported
+    """
+    try:
+        fd = os.open(mountpoint, os.O_RDONLY | os.O_DIRECTORY)
+    except OSError:
+        return None
+
+    affected_inodes = set()
+    ioctl_supported = None  # Track if ioctl works
+    try:
+        for bit_number in oos_blocks:
+            start_offset = bit_number * bm_byte_per_bit
+            end_offset = start_offset + bm_byte_per_bit
+
+            records = get_fsmap_for_range(fd, start_offset, end_offset)
+            if records is None:
+                # ioctl not supported
+                return None
+            ioctl_supported = True
+
+            for record in records:
+                if record['owner'] > 0:  # Valid inode
+                    affected_inodes.add(record['owner'])
+    finally:
+        os.close(fd)
+
+    if ioctl_supported is None:
+        # No blocks to check
+        return set()
+
+    if not affected_inodes:
+        return set()
+
+    # Map inodes to file paths
+    affected_files = set()
+    for root, dirs, files in os.walk(mountpoint):
+        for filename in files:
+            filepath = os.path.join(root, filename)
+            try:
+                stat = os.stat(filepath)
+                if stat.st_ino in affected_inodes:
+                    rel_path = os.path.relpath(filepath, mountpoint)
+                    affected_files.add(rel_path)
+            except OSError:
+                continue
+
+    return affected_files
+
+
+def analyze_partition_files(device_path: str, fstype: str, oos_blocks: list,
+                            bm_byte_per_bit: int, partition_size_bytes: int) -> dict:
+    """Analyze which files are affected by OOS blocks on a partition.
+
+    Args:
+        device_path: Path to the partition device
+        fstype: Filesystem type
+        oos_blocks: List of bit numbers for OOS blocks within this partition
+        bm_byte_per_bit: Bytes per bitmap bit
+        partition_size_bytes: Size of the partition in bytes
+
+    Returns:
+        Dict with:
+        - 'affected_files': Set of affected file paths, or None if couldn't determine
+        - 'method': 'reverse', 'forward', or 'entropy_only'
+    """
+    if not fstype:
+        return {'affected_files': None, 'method': 'no_filesystem'}
+
+    try:
+        with PartitionMount(device_path, fstype) as mount:
+            # Try reverse mapping first
+            affected = find_affected_files_reverse(mount.mountpoint, oos_blocks, bm_byte_per_bit)
+            if affected is not None:
+                return {'affected_files': affected, 'method': 'reverse'}
+
+            # Fallback to forward mapping for small partitions (< 1 GiB)
+            if partition_size_bytes < 1024 * 1024 * 1024:
+                affected = find_affected_files_forward(mount.mountpoint, oos_blocks, bm_byte_per_bit)
+                return {'affected_files': affected, 'method': 'forward'}
+
+            # Large partition without reverse mapping support
+            return {'affected_files': None, 'method': 'entropy_only'}
+
+    except subprocess.CalledProcessError:
+        return {'affected_files': None, 'method': 'mount_failed'}
+
+
+def generate_resync_commands(res_name: str, source_node: str, target_node: str,
+                             invoking_host: str) -> list:
+    """Generate resync commands to sync from source to target node.
+
+    Args:
+        res_name: DRBD resource name
+        source_node: Node with authoritative data (higher entropy if files affected,
+                    lower entropy if no files affected)
+        target_node: Node to be overwritten
+        invoking_host: The host where drbd-verify.py was invoked
+
+    Returns:
+        List of command strings to execute
+    """
+    commands = []
+
+    if invoking_host == target_node:
+        # Local node is target - use invalidate
+        cmd = f"drbdadm invalidate --reset-bitmap=no {res_name}:{source_node}"
+        commands.append(cmd)
+    elif invoking_host == source_node:
+        # Local node is source - use invalidate-remote
+        cmd = f"drbdadm invalidate-remote --reset-bitmap=no {res_name}:{target_node}"
+        commands.append(cmd)
+    else:
+        # Both nodes are remote - need to SSH
+        cmd = f"ssh {target_node} drbdadm invalidate --reset-bitmap=no {res_name}:{source_node}"
+        commands.append(cmd)
+
+    return commands
+
+
+def determine_resync_direction(oos_info: dict, node1: str, node2: str,
+                               files_affected: bool) -> tuple:
+    """Determine which node should be the resync source.
+
+    Args:
+        oos_info: OOS information dict containing entropy comparison results
+        node1: First node name
+        node2: Second node name
+        files_affected: Whether actual files are affected by the OOS blocks
+
+    Returns:
+        Tuple of (source_node, target_node) where source has authoritative data
+    """
+    key1 = f'{node1} higher'
+    key2 = f'{node2} higher'
+
+    node1_higher_kib = oos_info.get(key1, 0) * (oos_info.get('block_size', 4096) // 1024)
+    node2_higher_kib = oos_info.get(key2, 0) * (oos_info.get('block_size', 4096) // 1024)
+
+    if files_affected:
+        # Files affected: resync from higher entropy to lower entropy
+        if node1_higher_kib >= node2_higher_kib:
+            return (node1, node2)
+        else:
+            return (node2, node1)
+    else:
+        # No files affected: resync overwriting higher entropy (keep lower)
+        if node1_higher_kib >= node2_higher_kib:
+            return (node2, node1)
+        else:
+            return (node1, node2)
+
+
+def determine_datasets(oos_results: dict, all_nodes: set) -> list:
+    """Determine distinct datasets from OOS relationships.
+
+    Nodes with OOS=0 between them share the same dataset.
+    For nodes in different datasets, OOS values must be equal (transitivity).
+
+    Args:
+        oos_results: Dict mapping frozenset pairs to OOS info with 'value_KiB'
+        all_nodes: Set of all node names involved
+
+    Returns:
+        List of sets, each set contains node names sharing the same dataset.
+
+    Raises:
+        DatasetTransitivityError: If OOS values violate transitivity requirements.
+    """
+    # Build adjacency for nodes with OOS=0 (same dataset)
+    same_dataset = {node: {node} for node in all_nodes}
+
+    for pair, oos_info in oos_results.items():
+        if oos_info['value_KiB'] == 0:
+            nodes = list(pair)
+            if len(nodes) == 2:
+                node1, node2 = nodes
+                # Union the sets
+                combined = same_dataset[node1] | same_dataset[node2]
+                for n in combined:
+                    same_dataset[n] = combined
+
+    # Get unique datasets
+    datasets = []
+    seen = set()
+    for node in all_nodes:
+        dataset_key = frozenset(same_dataset[node])
+        if dataset_key not in seen:
+            seen.add(dataset_key)
+            datasets.append(same_dataset[node])
+
+    # Verify transitivity: OOS between any node in dataset A and any node in dataset B
+    # must be the same value
+    for i, dataset_a in enumerate(datasets):
+        for dataset_b in datasets[i+1:]:
+            expected_oos = None
+            for node_a in dataset_a:
+                for node_b in dataset_b:
+                    pair = frozenset([node_a, node_b])
+                    if pair in oos_results:
+                        oos_value = oos_results[pair]['value_KiB']
+                        if expected_oos is None:
+                            expected_oos = oos_value
+                        elif oos_value != expected_oos:
+                            raise DatasetTransitivityError(
+                                f'OOS transitivity violation: {node_a}-{node_b} has {oos_value} KiB, '
+                                f'but expected {expected_oos} KiB based on other pairs between '
+                                f'datasets {dataset_a} and {dataset_b}'
+                            )
+
+    return datasets
+
+
+def map_oos_to_partitions(oos_bitmap: tuple, kpartx: KpartxMappings) -> dict:
+    """Map out-of-sync blocks to partitions.
+
+    Args:
+        oos_bitmap: Tuple of (bm_byte_per_bit, bitmap_data)
+        kpartx: KpartxMappings context with partition information
+
+    Returns:
+        Dict with partition names as keys, each containing:
+        - 'oos_kib': Amount of OOS data in KiB
+        - 'fstype': Filesystem type or None
+        Also includes 'unpartitioned' for OOS blocks outside any partition.
+    """
+    bm_byte_per_bit, bitmap_data = oos_bitmap
+    result = {'unpartitioned': {'oos_kib': 0, 'fstype': None, 'blocks': []}}
+
+    # Initialize result for each partition
+    for name, part_info in kpartx.partitions.items():
+        result[name] = {
+            'oos_kib': 0,
+            'fstype': part_info['fstype'],
+            'blocks': []
+        }
+
+    # Map each OOS block to a partition
+    for bit_number in iterate_oos_offsets(bm_byte_per_bit, bitmap_data):
+        byte_offset = bit_number * bm_byte_per_bit
+        partition = kpartx.get_partition_for_offset(byte_offset, bm_byte_per_bit)
+
+        if partition:
+            result[partition]['oos_kib'] += bm_byte_per_bit // 1024
+            result[partition]['blocks'].append(bit_number)
+        else:
+            result['unpartitioned']['oos_kib'] += bm_byte_per_bit // 1024
+            result['unpartitioned']['blocks'].append(bit_number)
+
+    # Remove empty entries but keep blocks list for file analysis
+    filtered_result = {}
+    for name, info in result.items():
+        if info['oos_kib'] > 0:
+            filtered_result[name] = {
+                'oos_kib': info['oos_kib'],
+                'fstype': info['fstype'],
+                'blocks': info['blocks']
+            }
+
+    return filtered_result
+
 
 def process_res(res_json: dict, peers, level2: bool) -> dict:
     res_name = res_json['name']
@@ -383,38 +1060,16 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
 
     result_json = verify_res(res_json, peers, level2)
 
-    for connection_hosts, oos_dict in result_json['oos'].items():
-        if oos_dict['value_KiB'] > 0:
-            if host_name in connection_hosts:
-                [peer_name] = connection_hosts - {host_name}
-                log(f' Calculating entropy for all out-of-sync blocks {host_name}-{peer_name}',end='', flush=True)
-                oos_bitmap = get_oos_bitmap(res_json, peer_name)
-                backing_dev = backing_dev_res(res_name)
-                oos_blocks_entropy = get_oos_blocks_entropy(backing_dev, *oos_bitmap)
-                entropy_map[connection_hosts] = { host_name: oos_blocks_entropy }
+    # Check if we have any OOS that needs local analysis
+    has_local_oos = any(
+        oos_dict['value_KiB'] > 0 and host_name in connection_hosts
+        for connection_hosts, oos_dict in result_json['oos'].items()
+    )
 
-                peer_oos_blocks_entropy = fetch_peer_entropy(peer_name, res_name, host_name)
-                entropy_map[connection_hosts][peer_name] = peer_oos_blocks_entropy
-
-                local_higher = 0
-                peer_higher = 0
-
-                for bit_number, entropy in oos_blocks_entropy.items():
-                    peer_entropy = peer_oos_blocks_entropy.get(bit_number)
-                    if peer_entropy is not None:
-                        if entropy > peer_entropy:
-                            local_higher += 1
-                        elif peer_entropy > entropy:
-                            peer_higher += 1
-
-                bm_byte_per_bit = oos_bitmap[0]
-                bm_kbyte_per_bit = bm_byte_per_bit // 1024
-                log(f'\r {host_name} has higher entropy for {local_higher*bm_kbyte_per_bit} KiB\x1b[K')
-                log(f' {peer_name} has higher entropy for {peer_higher*bm_kbyte_per_bit} KiB')
-                result_json['oos'][connection_hosts][f'{host_name} higher'] = local_higher
-                result_json['oos'][connection_hosts][f'{peer_name} higher'] = peer_higher
-                result_json['oos'][connection_hosts][f'block_size'] = bm_byte_per_bit
-            else:
+    if not has_local_oos:
+        # Only remote connections have OOS, handle them without local snapshot
+        for connection_hosts, oos_dict in result_json['oos'].items():
+            if oos_dict['value_KiB'] > 0:
                 [peer_name1, peer_name2] = sorted(connection_hosts)
                 log(f' Calculating entropy for remote connection {peer_name1}-{peer_name2}', end='', flush=True)
 
@@ -432,14 +1087,205 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
                         elif peer2_entropy > entropy:
                             peer2_higher += 1
 
-                bm_byte_per_bit = result_json['oos'][connection_hosts][f'block_size']
+                bm_byte_per_bit = result_json['oos'][connection_hosts]['block_size']
                 bm_kbyte_per_bit = bm_byte_per_bit // 1024
                 log(f'\r {peer_name1} has higher entropy for {peer1_higher*bm_kbyte_per_bit} KiB\x1b[K')
                 log(f' {peer_name2} has higher entropy for {peer2_higher*bm_kbyte_per_bit} KiB')
                 result_json['oos'][connection_hosts][f'{peer_name1} higher'] = peer1_higher
                 result_json['oos'][connection_hosts][f'{peer_name2} higher'] = peer2_higher
+        return result_json
+
+    # We have local OOS - create a single snapshot for all analysis
+    backing_dev = backing_dev_res(res_name)
+
+    with LVMSnapShot(backing_dev) as snapshot:
+        with KpartxMappings(snapshot.snapshot_path) as kpartx:
+            # Collect all bitmaps and entropy data within snapshot context
+            local_bitmaps = {}  # peer_name -> (bm_byte_per_bit, bitmap_data)
+
+            for connection_hosts, oos_dict in result_json['oos'].items():
+                if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
+                    [peer_name] = connection_hosts - {host_name}
+                    local_bitmaps[peer_name] = get_oos_bitmap(res_json, peer_name, snapshot.snapshot_path)
+
+            # Calculate entropy for local OOS blocks (using snapshot)
+            for connection_hosts, oos_dict in result_json['oos'].items():
+                if oos_dict['value_KiB'] > 0:
+                    if host_name in connection_hosts:
+                        [peer_name] = connection_hosts - {host_name}
+                        log(f' Calculating entropy for all out-of-sync blocks '
+                            f'{host_name}-{peer_name}', end='', flush=True)
+                        oos_bitmap = local_bitmaps[peer_name]
+                        oos_blocks_entropy = get_oos_blocks_entropy(snapshot.snapshot_path, *oos_bitmap)
+                        entropy_map[connection_hosts] = {host_name: oos_blocks_entropy}
+
+                        peer_oos_blocks_entropy = fetch_peer_entropy(peer_name, res_name, host_name)
+                        entropy_map[connection_hosts][peer_name] = peer_oos_blocks_entropy
+
+                        local_higher = 0
+                        peer_higher = 0
+
+                        for bit_number, entropy in oos_blocks_entropy.items():
+                            peer_entropy = peer_oos_blocks_entropy.get(bit_number)
+                            if peer_entropy is not None:
+                                if entropy > peer_entropy:
+                                    local_higher += 1
+                                elif peer_entropy > entropy:
+                                    peer_higher += 1
+
+                        bm_byte_per_bit = oos_bitmap[0]
+                        bm_kbyte_per_bit = bm_byte_per_bit // 1024
+                        log(f'\r {host_name} has higher entropy for {local_higher*bm_kbyte_per_bit} KiB\x1b[K')
+                        log(f' {peer_name} has higher entropy for {peer_higher*bm_kbyte_per_bit} KiB')
+                        result_json['oos'][connection_hosts][f'{host_name} higher'] = local_higher
+                        result_json['oos'][connection_hosts][f'{peer_name} higher'] = peer_higher
+                        result_json['oos'][connection_hosts]['block_size'] = bm_byte_per_bit
+
+                        # Map OOS blocks to partitions
+                        oos_by_partition = map_oos_to_partitions(oos_bitmap, kpartx)
+                        # Store full info including blocks for later file analysis
+                        oos_dict['_partitions_with_blocks'] = oos_by_partition
+                        # Store cleaned version (without blocks) for JSON output
+                        result_json['oos'][connection_hosts]['partitions'] = {
+                            name: {'oos_kib': info['oos_kib'], 'fstype': info['fstype']}
+                            for name, info in oos_by_partition.items()
+                        }
+
+                        # Report unpartitioned OOS blocks
+                        if 'unpartitioned' in oos_by_partition:
+                            unpart = oos_by_partition['unpartitioned']
+                            log(f' WARNING: {unpart["oos_kib"]} KiB of OOS data is outside any partition')
+                            log('   (GPT/MBR header, gaps between partitions, or space after last partition)')
+
+                    else:
+                        [peer_name1, peer_name2] = sorted(connection_hosts)
+                        log(f' Calculating entropy for remote connection {peer_name1}-{peer_name2}', end='', flush=True)
+
+                        peer1_oos_blocks_entropy = fetch_peer_entropy(peer_name1, res_name, peer_name2)
+                        peer2_oos_blocks_entropy = fetch_peer_entropy(peer_name2, res_name, peer_name1)
+
+                        peer1_higher = 0
+                        peer2_higher = 0
+
+                        for bit_number, entropy in peer1_oos_blocks_entropy.items():
+                            peer2_entropy = peer2_oos_blocks_entropy.get(bit_number)
+                            if peer2_entropy is not None:
+                                if entropy > peer2_entropy:
+                                    peer1_higher += 1
+                                elif peer2_entropy > entropy:
+                                    peer2_higher += 1
+
+                        bm_byte_per_bit = result_json['oos'][connection_hosts]['block_size']
+                        bm_kbyte_per_bit = bm_byte_per_bit // 1024
+                        log(f'\r {peer_name1} has higher entropy for {peer1_higher*bm_kbyte_per_bit} KiB\x1b[K')
+                        log(f' {peer_name2} has higher entropy for {peer2_higher*bm_kbyte_per_bit} KiB')
+                        result_json['oos'][connection_hosts][f'{peer_name1} higher'] = peer1_higher
+                        result_json['oos'][connection_hosts][f'{peer_name2} higher'] = peer2_higher
+
+            # Determine datasets
+            all_nodes = set()
+            for connection_hosts in result_json['oos'].keys():
+                all_nodes.update(connection_hosts)
+
+            if all_nodes:
+                try:
+                    datasets = determine_datasets(result_json['oos'], all_nodes)
+                    result_json['datasets'] = [sorted(list(ds)) for ds in datasets]
+
+                    log('\nDataset analysis:')
+                    log(f'  Number of distinct datasets: {len(datasets)}')
+                    for i, ds in enumerate(datasets, 1):
+                        log(f'  Dataset {i}: {", ".join(sorted(ds))}')
+
+                except DatasetTransitivityError as e:
+                    log(f'\nERROR: {e}')
+                    result_json['dataset_error'] = str(e)
+                    return result_json
+
+            # Analyze files on partitions and generate resync suggestions
+            result_json['resync_suggestions'] = []
+
+            for connection_hosts, oos_dict in result_json['oos'].items():
+                if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
+                    [peer_name] = connection_hosts - {host_name}
+                    # Use internal partitions data with blocks for file analysis
+                    partitions = oos_dict.get('_partitions_with_blocks', {})
+                    bm_byte_per_bit = oos_dict.get('block_size', 4096)
+
+                    files_affected = False
+                    all_affected_files = set()
+
+                    for part_name, part_info in partitions.items():
+                        if part_name == 'unpartitioned':
+                            continue
+
+                        fstype = part_info.get('fstype')
+                        if not fstype:
+                            log(f' Partition {part_name}: no filesystem detected')
+                            continue
+
+                        oos_blocks = part_info.get('blocks', [])
+                        if not oos_blocks:
+                            continue
+
+                        # Get partition size from kpartx
+                        kpart_info = kpartx.partitions.get(part_name, {})
+                        part_size_bytes = kpart_info.get('length_sectors', 0) * 512
+
+                        log(f' Analyzing files on partition {part_name} ({fstype})...', end='', flush=True)
+
+                        analysis = analyze_partition_files(
+                            kpart_info.get('dev_path', f'/dev/mapper/{part_name}'),
+                            fstype, oos_blocks, bm_byte_per_bit, part_size_bytes
+                        )
+
+                        method = analysis.get('method', 'unknown')
+                        affected = analysis.get('affected_files')
+
+                        if affected is not None:
+                            if affected:
+                                files_affected = True
+                                all_affected_files.update(affected)
+                                log(f'\r Partition {part_name}: {len(affected)} file(s) affected (via {method})\x1b[K')
+                                for f in sorted(affected)[:10]:  # Show first 10
+                                    log(f'   - {f}')
+                                if len(affected) > 10:
+                                    log(f'   ... and {len(affected) - 10} more')
+                            else:
+                                log(f'\r Partition {part_name}: no files affected (via {method})\x1b[K')
+                        else:
+                            log(f'\r Partition {part_name}: could not determine affected files ({method})\x1b[K')
+
+                    # Store file analysis results
+                    oos_dict['files_affected'] = files_affected
+                    if all_affected_files:
+                        oos_dict['affected_files'] = sorted(list(all_affected_files))
+
+                    # Generate resync suggestion
+                    source, target = determine_resync_direction(
+                        oos_dict, host_name, peer_name, files_affected
+                    )
+                    commands = generate_resync_commands(res_name, source, target, host_name)
+
+                    suggestion = {
+                        'connection': f'{host_name}-{peer_name}',
+                        'source': source,
+                        'target': target,
+                        'files_affected': files_affected,
+                        'commands': commands
+                    }
+                    result_json['resync_suggestions'].append(suggestion)
+
+                    # Output suggestion
+                    log(f'\nResync suggestion for {host_name}-{peer_name}:')
+                    if files_affected:
+                        log(f'  Files are affected - sync from higher entropy ({source}) to lower ({target})')
+                    else:
+                        log(f'  No files affected - overwrite higher entropy ({target}) from ({source})')
+                    log(f'  Command: {commands[0]}')
 
     return result_json
+
 
 def json_key_to_frozenset(oos_dict: dict) -> dict:
     """Convert OOS dictionary with comma-separated string keys to frozenset keys."""
@@ -455,9 +1301,12 @@ def frozenset_to_json_key(result_json: dict) -> dict:
     json_result = {}
     for res_name, res_data in result_json.items():
         json_res_data = res_data.copy()
-        json_res_data['oos'] = {
-            ','.join(sorted(k)): v for k, v in res_data['oos'].items()
-        }
+        # Convert frozenset keys to comma-separated strings and remove internal fields
+        json_res_data['oos'] = {}
+        for k, v in res_data['oos'].items():
+            # Remove internal fields from OOS dict
+            cleaned_v = {key: val for key, val in v.items() if not key.startswith('_')}
+            json_res_data['oos'][','.join(sorted(k))] = cleaned_v
         json_result[res_name] = json_res_data
     return json_result
 
@@ -467,16 +1316,16 @@ def main() -> int:
     result_json = {}
 
     desc = """This program automates running DRBD's verification
-operation on all the resources of this host."""
+           operation on all the resources of this host."""
     epilog = """It is intended for
-interactive use, as it updates its progress display every 3 seconds.
-It starts verifying operations between diskfull peers by copying
-itself to those machines (/tmp/ folder) and running itself there. For
-that, it requires logging into all peers by ssh without providing a
-password. Please use ssh keys and the ssh-agent to enable passwordless
-login.  It creates a file in the current working directory with the
-name drbd-verify-result_YYYY-MM-DD_HHMM.json that contains the results
-in JSON format."""
+             interactive use, as it updates its progress display every 3 seconds.
+             It starts verifying operations between diskfull peers by copying
+             itself to those machines (/tmp/ folder) and running itself there. For
+             that, it requires logging into all peers by ssh without providing a
+             password. Please use ssh keys and the ssh-agent to enable passwordless
+             login.  It creates a file in the current working directory with the
+             name drbd-verify-result_YYYY-MM-DD_HHMM.json that contains the results
+             in JSON format."""
 
     arg_parser = argparse.ArgumentParser(description=desc, epilog=epilog)
     arg_parser.add_argument('-j', '--json', dest='json', action='store_true',
@@ -515,9 +1364,12 @@ in JSON format."""
 
         res_json = work[0]
         peer_name = args.peers[0]
-        oos_bitmap = get_oos_bitmap(res_json, peer_name)
         backing_dev = backing_dev_res(res_json['name'])
-        oos_blocks_entropy = get_oos_blocks_entropy(backing_dev, *oos_bitmap)
+
+        # Create snapshot for consistent reads
+        with LVMSnapShot(backing_dev) as snapshot:
+            oos_bitmap = get_oos_bitmap(res_json, peer_name, snapshot.snapshot_path)
+            oos_blocks_entropy = get_oos_blocks_entropy(snapshot.snapshot_path, *oos_bitmap)
 
         print(json.dumps(oos_blocks_entropy))
         return 0
