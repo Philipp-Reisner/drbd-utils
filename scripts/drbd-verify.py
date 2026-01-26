@@ -1727,6 +1727,8 @@ def main() -> int:
                             help='For internal use, run filesystem check only')
     arg_parser.add_argument('-p', '--peers', dest='peers', type=str, nargs='*',
                             help='run verify only to these peers')
+    arg_parser.add_argument('--do-it', dest='do_it', action='store_true',
+                            help='Execute the suggested resync commands')
     args = arg_parser.parse_args()
     output_json = args.json
 
@@ -1796,6 +1798,21 @@ def main() -> int:
 
     log(f'all results as JSON (also in file {result_file_name}):')
     print(json.dumps(frozenset_to_json_key(result_json), sort_keys=True, indent=4))
+
+    # Execute resync commands if --do-it was specified
+    if args.do_it:
+        for res_name, res_data in result_json.items():
+            suggestions = res_data.get('resync_suggestions', [])
+            for suggestion in suggestions:
+                for cmd in suggestion.get('commands', []):
+                    log(f'\nExecuting: {cmd}')
+                    # Commands may be local drbdadm or ssh commands
+                    result = subprocess.run(cmd, shell=True)
+                    if result.returncode != 0:
+                        log(f'  Command failed with exit code {result.returncode}')
+                    else:
+                        log(f'  Command completed successfully')
+
     return 0
 
 
