@@ -453,6 +453,27 @@ def log_peer_result(peer_result: dict):
         log(f'\r {key_str} out-of-sync: {peer_result[key]["value_KiB"]} KiB')
 
 
+def is_resource_ready(res_json: dict) -> tuple:
+    """Check if a resource is ready for verification.
+
+    A resource is ready when all connections have replication-state "Established".
+    This ensures no ongoing resync or verify operations.
+
+    Args:
+        res_json: Resource JSON from drbdsetup status
+
+    Returns:
+        Tuple of (is_ready: bool, reason: str or None)
+    """
+    for conn in res_json.get('connections', []):
+        conn_name = conn.get('name', 'unknown')
+        for peer_dev in conn.get('peer_devices', []):
+            repl_state = peer_dev.get('replication-state', 'Unknown')
+            if repl_state != 'Established':
+                return (False, f'connection {conn_name} has replication-state {repl_state}')
+    return (True, None)
+
+
 def run_remote_script(peer_name: str, script_args: list, copy_script: bool = False,
                       json_object_hook=None) -> dict:
     """Run this script on a remote peer via SSH and return JSON result.
@@ -1788,6 +1809,13 @@ def main() -> int:
     result_file_name = datetime.datetime.now().strftime('drbd-verify-result_%Y-%m-%d_%H%M.json')
     for res_json in work:
         res_name = res_json['name']
+
+        # Skip resources with ongoing resync or verify operations
+        ready, reason = is_resource_ready(res_json)
+        if not ready:
+            log(f'Skipping {res_name}: {reason}')
+            continue
+
         res_json = process_res(res_json, args.peers, args.level2)
         if res_json['oos'] or args.level2:
             result_json[res_name] = res_json
