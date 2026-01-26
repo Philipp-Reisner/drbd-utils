@@ -1719,13 +1719,13 @@ def main() -> int:
                             help='only output json, suspress progress output')
     arg_parser.add_argument('-r', '--resource', dest='res_names', type=str, nargs='*',
                             help='Opereate only on the specified resource')
-    arg_parser.add_argument('-2', '--level2', dest='level2', action='store_true',
+    arg_parser.add_argument('--level2', dest='level2', action='store_true',
                             help='For internal use, no recursion')
-    arg_parser.add_argument('-e', '--entropy-only', dest='entropy_only', action='store_true',
+    arg_parser.add_argument('--entropy-only', dest='entropy_only', action='store_true',
                             help='For internal use, no recursion')
-    arg_parser.add_argument('-f', '--fsck-only', dest='fsck_only', action='store_true',
+    arg_parser.add_argument('--fsck-only', dest='fsck_only', action='store_true',
                             help='For internal use, run filesystem check only')
-    arg_parser.add_argument('-p', '--peers', dest='peers', type=str, nargs='*',
+    arg_parser.add_argument('--peers', dest='peers', type=str, nargs='*',
                             help='run verify only to these peers')
     arg_parser.add_argument('--do-it', dest='do_it', action='store_true',
                             help='Execute the suggested resync commands')
