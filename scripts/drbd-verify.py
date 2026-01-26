@@ -1212,23 +1212,21 @@ def generate_resync_commands(res_name: str, source_node: str, target_node: str,
     return commands
 
 
-def determine_resync_direction(oos_info: dict, node1: str, node2: str,
-                               files_affected: bool) -> tuple:
+def determine_resync_direction(oos_info: dict, node1: str, node2: str) -> tuple:
     """Determine which node should be the resync source.
 
     Decision priority:
     1. Prefer node with fewer filesystem errors (from fsck)
     2. If errors equal, prefer node with fewer warnings
-    3. If both equal, fall back to entropy-based decision
+    3. If both equal, prefer node with higher entropy (more likely has real data)
 
     Args:
         oos_info: OOS information dict containing entropy comparison and fsck results
         node1: First node name
         node2: Second node name
-        files_affected: Whether actual files are affected by the OOS blocks
 
     Returns:
-        Tuple of (source_node, target_node, reason) where source has authoritative data
+        Tuple of (source_node, target_node) where source has authoritative data
     """
     # Get fsck results if available
     fsck_data = oos_info.get('_fsck', {})
@@ -1256,25 +1254,18 @@ def determine_resync_direction(oos_info: dict, node1: str, node2: str,
         else:
             return (node2, node1)
 
-    # Fall back to entropy-based decision
+    # Fall back to entropy-based decision: higher entropy is more likely real data
     key1 = f'{node1} higher'
     key2 = f'{node2} higher'
 
     node1_higher_kib = oos_info.get(key1, 0) * (oos_info.get('block_size', 4096) // 1024)
     node2_higher_kib = oos_info.get(key2, 0) * (oos_info.get('block_size', 4096) // 1024)
 
-    if files_affected:
-        # Files affected: resync from higher entropy to lower entropy
-        if node1_higher_kib >= node2_higher_kib:
-            return (node1, node2)
-        else:
-            return (node2, node1)
+    # Resync from higher entropy to lower entropy
+    if node1_higher_kib >= node2_higher_kib:
+        return (node1, node2)
     else:
-        # No files affected: resync overwriting higher entropy (keep lower)
-        if node1_higher_kib >= node2_higher_kib:
-            return (node2, node1)
-        else:
-            return (node1, node2)
+        return (node2, node1)
 
 
 def determine_datasets(oos_results: dict, all_nodes: set) -> list:
@@ -1640,7 +1631,7 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
 
                     # Generate resync suggestion
                     source, target = determine_resync_direction(
-                        oos_dict, host_name, peer_name, files_affected
+                        oos_dict, host_name, peer_name
                     )
                     commands = generate_resync_commands(res_name, source, target, host_name)
 
@@ -1676,10 +1667,8 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
                         log(f'  Based on fsck warnings: {source} has fewer warnings')
                         log(f'    {host_name}: {local_fsck["warnings"]} warnings, '
                             f'{peer_name}: {peer_fsck_info["warnings"]} warnings')
-                    elif files_affected:
-                        log(f'  Based on entropy (files affected): sync from higher entropy ({source}) to lower ({target})')
                     else:
-                        log(f'  Based on entropy (no files affected): overwrite higher entropy ({target}) from ({source})')
+                        log(f'  Based on entropy: sync from higher entropy ({source}) to lower ({target})')
                     log(f'  Command: {commands[0]}')
 
     return result_json
