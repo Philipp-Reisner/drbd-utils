@@ -30,6 +30,21 @@ this_prog_name = os.path.basename(this_prog_path)
 REQUIRED_TOOLS = ['kpartx', 'blkid', 'drbdsetup', 'drbdmeta', 'lvcreate', 'lvremove',
                   'mount', 'umount', 'ssh', 'scp', 'mktemp']
 
+# Mapping of filesystem type to fsck tool name
+FSCK_TOOLS = {
+    'xfs': 'xfs_repair',
+    'ext2': 'e2fsck',
+    'ext3': 'e2fsck',
+    'ext4': 'e2fsck',
+    'vfat': 'fsck.fat',
+    'fat16': 'fsck.fat',
+    'fat32': 'fsck.fat',
+    'ntfs': 'ntfsfix',
+}
+
+# Set of available fsck tools (populated by check_fsck_tools)
+available_fsck_tools = set()
+
 
 def check_required_tools() -> None:
     """Check that all required external tools are available.
@@ -45,6 +60,276 @@ def check_required_tools() -> None:
         print(f'Error: Required tools not found: {", ".join(missing)}', file=sys.stderr)
         print('Please install the missing tools and try again.', file=sys.stderr)
         sys.exit(1)
+
+
+def check_fsck_tools() -> None:
+    """Check which optional fsck tools are available.
+
+    Populates the global available_fsck_tools set with tool names that are found.
+    """
+    global available_fsck_tools
+    unique_tools = set(FSCK_TOOLS.values())
+    for tool in unique_tools:
+        if shutil.which(tool) is not None:
+            available_fsck_tools.add(tool)
+
+
+def parse_xfs_repair_output(stdout: str, stderr: str, returncode: int) -> dict:
+    """Parse xfs_repair -n output to count errors and warnings.
+
+    Args:
+        stdout: Standard output from xfs_repair
+        stderr: Standard error from xfs_repair
+        returncode: Exit code (0=clean, 1=corruption, 2=dirty log)
+
+    Returns:
+        Dict with 'errors' and 'warnings' counts
+    """
+    errors = 0
+    warnings = 0
+    combined = stdout + '\n' + stderr
+
+    # Error patterns - actions that would be taken in repair mode
+    error_patterns = [
+        r'\bwould\s+(clear|correct|reset|rebuild|fix|remove|free)',
+        r'\bwill\s+(clear|correct|reset|rebuild|fix|remove|free)',
+        r'\bclearing\b',
+        r'\bcorrecting\b',
+        r'\bresetting\b',
+        r'\bjunking\s+entry\b',
+        r'\bbad\s+(extent|fork|attribute|inode)\b',
+        r'\bdisconnected\s+(inode|dir)\b',
+        r'\bNo\s+modify\s+flag\s+set,\s+skipping',
+    ]
+
+    # Warning patterns - informational but concerning
+    warning_patterns = [
+        r'\bmissing\b',
+        r'\bunexpected\b',
+        r'\binconsistent\b',
+    ]
+
+    for pattern in error_patterns:
+        errors += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    for pattern in warning_patterns:
+        warnings += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    # If return code indicates corruption but we found no specific errors, count as 1 error
+    if returncode == 1 and errors == 0:
+        errors = 1
+
+    return {'errors': errors, 'warnings': warnings}
+
+
+def parse_e2fsck_output(stdout: str, stderr: str, returncode: int) -> dict:
+    """Parse e2fsck -n -f output to count errors and warnings.
+
+    Args:
+        stdout: Standard output from e2fsck
+        stderr: Standard error from e2fsck
+        returncode: Exit code (bitmask: 1=corrected, 4=uncorrected)
+
+    Returns:
+        Dict with 'errors' and 'warnings' counts
+    """
+    errors = 0
+    warnings = 0
+    combined = stdout + '\n' + stderr
+
+    # Error patterns - things that would be fixed
+    error_patterns = [
+        r'\bFIXED\b',
+        r'\bCLEARED\b',
+        r'\bSALVAGED\b',
+        r'\bTRUNCATED\b',
+        r'\bRECOVERED\b',
+        r'\bIllegal\b',
+        r'\bInvalid\b',
+        r'\bDuplicate\b',
+        r'\bMissing\b',
+        r'\bError\s+reading\b',
+        r'\bCorrupt\b',
+        r'\?\s*\bno\b',  # Prompts answered 'no' in -n mode
+    ]
+
+    # Warning patterns
+    warning_patterns = [
+        r'\bwarning\b',
+        r'\bnon-contiguous\b',
+    ]
+
+    for pattern in error_patterns:
+        errors += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    for pattern in warning_patterns:
+        warnings += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    # Check return code for errors left uncorrected
+    if returncode & 4 and errors == 0:
+        errors = 1
+
+    return {'errors': errors, 'warnings': warnings}
+
+
+def parse_fsck_fat_output(stdout: str, stderr: str, returncode: int) -> dict:
+    """Parse fsck.fat -n output to count errors and warnings.
+
+    Args:
+        stdout: Standard output from fsck.fat
+        stderr: Standard error from fsck.fat
+        returncode: Exit code (0=clean, 1=errors found)
+
+    Returns:
+        Dict with 'errors' and 'warnings' counts
+    """
+    errors = 0
+    warnings = 0
+    combined = stdout + '\n' + stderr
+
+    # Error patterns - actual filesystem problems
+    error_patterns = [
+        r'\bTruncating\s+file\b',
+        r'\bcorrupt\b',
+        r'\binvalid\b',
+        r'\bcross-link\b',
+        r'\borphan\b',
+        r'\bcontains\s+a?\s*free\s+cluster\b',
+        r'\bfirst\s+cluster\s+.*\s+out\s+of\b',
+        r'\bBoth\s+FATs\s+.*\s+corrupt\b',
+        r'\bshare\s+.*\s+cluster\b',
+    ]
+
+    # Warning patterns - less severe issues
+    warning_patterns = [
+        r'\bDirty\s+bit\s+is\s+set\b',
+        r'\bFATs\s+differ\b',
+        r'\breclaimed\b',
+    ]
+
+    for pattern in error_patterns:
+        errors += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    for pattern in warning_patterns:
+        warnings += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    # If return code indicates errors but we found none, count as 1
+    if returncode == 1 and errors == 0:
+        errors = 1
+
+    return {'errors': errors, 'warnings': warnings}
+
+
+def parse_ntfsfix_output(stdout: str, stderr: str, returncode: int) -> dict:
+    """Parse ntfsfix -n output to count errors and warnings.
+
+    Args:
+        stdout: Standard output from ntfsfix
+        stderr: Standard error from ntfsfix
+        returncode: Exit code
+
+    Returns:
+        Dict with 'errors' and 'warnings' counts
+    """
+    errors = 0
+    warnings = 0
+    combined = stdout + '\n' + stderr
+
+    # Error patterns
+    error_patterns = [
+        r'\bFAILED\b',
+        r'\bError\b',
+        r'\bcorrupt\b',
+        r'\bmissing\b',
+        r'\bInput/output\s+error\b',
+        r'\bFailed\s+to\s+load\b',
+        r'\bUnrecoverable\b',
+    ]
+
+    # Warning patterns
+    warning_patterns = [
+        r'\bYou\s+should\s+run\s+chkdsk\b',
+        r'\bscheduled\b.*\bcheck\b',
+    ]
+
+    for pattern in error_patterns:
+        errors += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    for pattern in warning_patterns:
+        warnings += len(re.findall(pattern, combined, re.IGNORECASE))
+
+    # Non-zero return with no errors means something went wrong
+    if returncode != 0 and errors == 0:
+        errors = 1
+
+    return {'errors': errors, 'warnings': warnings}
+
+
+def run_fsck_check(device_path: str, fstype: str) -> Optional[dict]:
+    """Run filesystem check on a device and return error/warning counts.
+
+    Args:
+        device_path: Path to the partition device (must be unmounted)
+        fstype: Filesystem type (xfs, ext2, ext3, ext4, vfat, ntfs, etc.)
+
+    Returns:
+        Dict with 'errors' and 'warnings' counts, or None if tool unavailable
+    """
+    tool = FSCK_TOOLS.get(fstype)
+    if tool is None:
+        return None
+
+    if tool not in available_fsck_tools:
+        return None
+
+    # Build command based on tool
+    if tool == 'xfs_repair':
+        cmd = ['xfs_repair', '-n', device_path]
+        parser = parse_xfs_repair_output
+    elif tool == 'e2fsck':
+        cmd = ['e2fsck', '-n', '-f', device_path]
+        parser = parse_e2fsck_output
+    elif tool == 'fsck.fat':
+        cmd = ['fsck.fat', '-n', device_path]
+        parser = parse_fsck_fat_output
+    elif tool == 'ntfsfix':
+        cmd = ['ntfsfix', '-n', device_path]
+        parser = parse_ntfsfix_output
+    else:
+        return None
+
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True)
+        return parser(result.stdout, result.stderr, result.returncode)
+    except (subprocess.SubprocessError, OSError):
+        return None
+
+
+def run_fsck_on_partitions(kpartx: 'KpartxMappings') -> dict:
+    """Run filesystem checks on all partitions.
+
+    Args:
+        kpartx: KpartxMappings context with partition information
+
+    Returns:
+        Dict mapping partition name to fsck results:
+        {partition_name: {'fstype': str, 'errors': int, 'warnings': int}, ...}
+    """
+    results = {}
+    for name, part_info in kpartx.partitions.items():
+        fstype = part_info.get('fstype')
+        if not fstype:
+            continue
+
+        fsck_result = run_fsck_check(part_info['dev_path'], fstype)
+        if fsck_result is not None:
+            results[name] = {
+                'fstype': fstype,
+                'errors': fsck_result['errors'],
+                'warnings': fsck_result['warnings']
+            }
+
+    return results
 
 
 class LVMSnapShot:
@@ -477,6 +762,21 @@ def fetch_peer_entropy(peer_name: str, res_name: str, target_peer: str) -> dict:
     return run_remote_script(
         peer_name, script_args, copy_script=True,
         json_object_hook=lambda d: {int(k): v for k, v in d.items()})
+
+
+def fetch_peer_fsck(peer_name: str, res_name: str) -> dict:
+    """Fetch filesystem check results from a remote peer via SSH.
+
+    Args:
+        peer_name: The peer to SSH into
+        res_name: The resource name
+
+    Returns:
+        Dict mapping partition name to fsck results:
+        {partition_name: {'fstype': str, 'errors': int, 'warnings': int}, ...}
+    """
+    script_args = ['--resource', res_name, '--fsck-only', '--peers', peer_name]
+    return run_remote_script(peer_name, script_args, copy_script=True)
 
 
 class DatasetTransitivityError(Exception):
@@ -916,15 +1216,47 @@ def determine_resync_direction(oos_info: dict, node1: str, node2: str,
                                files_affected: bool) -> tuple:
     """Determine which node should be the resync source.
 
+    Decision priority:
+    1. Prefer node with fewer filesystem errors (from fsck)
+    2. If errors equal, prefer node with fewer warnings
+    3. If both equal, fall back to entropy-based decision
+
     Args:
-        oos_info: OOS information dict containing entropy comparison results
+        oos_info: OOS information dict containing entropy comparison and fsck results
         node1: First node name
         node2: Second node name
         files_affected: Whether actual files are affected by the OOS blocks
 
     Returns:
-        Tuple of (source_node, target_node) where source has authoritative data
+        Tuple of (source_node, target_node, reason) where source has authoritative data
     """
+    # Get fsck results if available
+    fsck_data = oos_info.get('_fsck', {})
+    node1_fsck = fsck_data.get(node1, {'errors': 0, 'warnings': 0})
+    node2_fsck = fsck_data.get(node2, {'errors': 0, 'warnings': 0})
+
+    node1_errors = node1_fsck.get('errors', 0)
+    node2_errors = node2_fsck.get('errors', 0)
+    node1_warnings = node1_fsck.get('warnings', 0)
+    node2_warnings = node2_fsck.get('warnings', 0)
+
+    # Decision based on fsck errors first
+    if node1_errors != node2_errors:
+        # Prefer node with fewer errors as source
+        if node1_errors < node2_errors:
+            return (node1, node2)
+        else:
+            return (node2, node1)
+
+    # If errors equal, check warnings
+    if node1_warnings != node2_warnings:
+        # Prefer node with fewer warnings as source
+        if node1_warnings < node2_warnings:
+            return (node1, node2)
+        else:
+            return (node2, node1)
+
+    # Fall back to entropy-based decision
     key1 = f'{node1} higher'
     key2 = f'{node2} higher'
 
@@ -1100,6 +1432,35 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
 
     with LVMSnapShot(backing_dev) as snapshot:
         with KpartxMappings(snapshot.snapshot_path) as kpartx:
+            # Run filesystem checks on partitions (before mounting for file analysis)
+            log(' Running filesystem checks on local partitions...', end='', flush=True)
+            local_fsck_results = run_fsck_on_partitions(kpartx)
+            if local_fsck_results:
+                total_errors = sum(r['errors'] for r in local_fsck_results.values())
+                total_warnings = sum(r['warnings'] for r in local_fsck_results.values())
+                log(f'\r Filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
+                for part_name, fsck_info in local_fsck_results.items():
+                    if fsck_info['errors'] > 0 or fsck_info['warnings'] > 0:
+                        log(f'   {part_name} ({fsck_info["fstype"]}): '
+                            f'{fsck_info["errors"]} errors, {fsck_info["warnings"]} warnings')
+            else:
+                log(f'\r Filesystem check: no supported filesystems found\x1b[K')
+
+            # Fetch remote fsck results for each peer with OOS
+            peer_fsck_results = {}  # peer_name -> {partition_name: fsck_result}
+            for connection_hosts, oos_dict in result_json['oos'].items():
+                if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
+                    [peer_name] = connection_hosts - {host_name}
+                    log(f' Fetching filesystem check from {peer_name}...', end='', flush=True)
+                    peer_fsck = fetch_peer_fsck(peer_name, res_name)
+                    peer_fsck_results[peer_name] = peer_fsck
+                    if peer_fsck:
+                        total_errors = sum(r['errors'] for r in peer_fsck.values())
+                        total_warnings = sum(r['warnings'] for r in peer_fsck.values())
+                        log(f'\r {peer_name} filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
+                    else:
+                        log(f'\r {peer_name} filesystem check: no supported filesystems found\x1b[K')
+
             # Collect all bitmaps and entropy data within snapshot context
             local_bitmaps = {}  # peer_name -> (bm_byte_per_bit, bitmap_data)
 
@@ -1156,6 +1517,22 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
                             unpart = oos_by_partition['unpartitioned']
                             log(f' WARNING: {unpart["oos_kib"]} KiB of OOS data is outside any partition')
                             log('   (GPT/MBR header, gaps between partitions, or space after last partition)')
+
+                        # Store fsck results for this connection
+                        local_errors = sum(r['errors'] for r in local_fsck_results.values())
+                        local_warnings = sum(r['warnings'] for r in local_fsck_results.values())
+                        peer_fsck = peer_fsck_results.get(peer_name, {})
+                        peer_errors = sum(r['errors'] for r in peer_fsck.values())
+                        peer_warnings = sum(r['warnings'] for r in peer_fsck.values())
+
+                        oos_dict['_fsck'] = {
+                            host_name: {'errors': local_errors, 'warnings': local_warnings},
+                            peer_name: {'errors': peer_errors, 'warnings': peer_warnings}
+                        }
+                        result_json['oos'][connection_hosts]['fsck'] = {
+                            host_name: {'errors': local_errors, 'warnings': local_warnings},
+                            peer_name: {'errors': peer_errors, 'warnings': peer_warnings}
+                        }
 
                     else:
                         [peer_name1, peer_name2] = sorted(connection_hosts)
@@ -1267,21 +1644,42 @@ def process_res(res_json: dict, peers, level2: bool) -> dict:
                     )
                     commands = generate_resync_commands(res_name, source, target, host_name)
 
+                    # Determine the reason for the decision
+                    fsck_data = oos_dict.get('_fsck', {})
+                    local_fsck = fsck_data.get(host_name, {'errors': 0, 'warnings': 0})
+                    peer_fsck_info = fsck_data.get(peer_name, {'errors': 0, 'warnings': 0})
+
+                    if local_fsck['errors'] != peer_fsck_info['errors']:
+                        decision_reason = 'fsck_errors'
+                    elif local_fsck['warnings'] != peer_fsck_info['warnings']:
+                        decision_reason = 'fsck_warnings'
+                    else:
+                        decision_reason = 'entropy'
+
                     suggestion = {
                         'connection': f'{host_name}-{peer_name}',
                         'source': source,
                         'target': target,
                         'files_affected': files_affected,
+                        'decision_reason': decision_reason,
                         'commands': commands
                     }
                     result_json['resync_suggestions'].append(suggestion)
 
                     # Output suggestion
                     log(f'\nResync suggestion for {host_name}-{peer_name}:')
-                    if files_affected:
-                        log(f'  Files are affected - sync from higher entropy ({source}) to lower ({target})')
+                    if decision_reason == 'fsck_errors':
+                        log(f'  Based on fsck errors: {source} has fewer errors')
+                        log(f'    {host_name}: {local_fsck["errors"]} errors, '
+                            f'{peer_name}: {peer_fsck_info["errors"]} errors')
+                    elif decision_reason == 'fsck_warnings':
+                        log(f'  Based on fsck warnings: {source} has fewer warnings')
+                        log(f'    {host_name}: {local_fsck["warnings"]} warnings, '
+                            f'{peer_name}: {peer_fsck_info["warnings"]} warnings')
+                    elif files_affected:
+                        log(f'  Based on entropy (files affected): sync from higher entropy ({source}) to lower ({target})')
                     else:
-                        log(f'  No files affected - overwrite higher entropy ({target}) from ({source})')
+                        log(f'  Based on entropy (no files affected): overwrite higher entropy ({target}) from ({source})')
                     log(f'  Command: {commands[0]}')
 
     return result_json
@@ -1336,12 +1734,15 @@ def main() -> int:
                             help='For internal use, no recursion')
     arg_parser.add_argument('-e', '--entropy-only', dest='entropy_only', action='store_true',
                             help='For internal use, no recursion')
+    arg_parser.add_argument('-f', '--fsck-only', dest='fsck_only', action='store_true',
+                            help='For internal use, run filesystem check only')
     arg_parser.add_argument('-p', '--peers', dest='peers', type=str, nargs='*',
                             help='run verify only to these peers')
     args = arg_parser.parse_args()
     output_json = args.json
 
     check_required_tools()
+    check_fsck_tools()
 
     with subprocess.Popen(['drbdsetup', 'status', '--json'], stdout=subprocess.PIPE) as p:
         drbd_status_json = json.load(p.stdout)
@@ -1372,6 +1773,25 @@ def main() -> int:
             oos_blocks_entropy = get_oos_blocks_entropy(snapshot.snapshot_path, *oos_bitmap)
 
         print(json.dumps(oos_blocks_entropy))
+        return 0
+
+    if args.fsck_only:
+        if args.res_names is None or len(args.res_names) > 1:
+            print('Naming a resource is mandatory in --fsck-only mode', file=sys.stderr)
+            sys.exit(10)
+        if args.peers is None or len(args.peers) > 1:
+            print('Exactly one peer is necessary in --fsck-only mode', file=sys.stderr)
+            sys.exit(10)
+
+        res_json = work[0]
+        backing_dev = backing_dev_res(res_json['name'])
+
+        # Create snapshot and run fsck on partitions
+        with LVMSnapShot(backing_dev) as snapshot:
+            with KpartxMappings(snapshot.snapshot_path) as kpartx:
+                fsck_results = run_fsck_on_partitions(kpartx)
+
+        print(json.dumps(fsck_results))
         return 0
 
     result_file_name = datetime.datetime.now().strftime('drbd-verify-result_%Y-%m-%d_%H%M.json')
