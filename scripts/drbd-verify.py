@@ -27,6 +27,8 @@ output_json = False
 this_prog_path = os.path.realpath(__file__)
 this_prog_name = os.path.basename(this_prog_path)
 
+REMOTE_SCRIPT_DIR = '/run/drbd-verify'
+
 REQUIRED_TOOLS = ['kpartx', 'blkid', 'drbdsetup', 'drbdmeta', 'lvcreate', 'lvremove',
                   'mount', 'umount', 'ssh', 'scp', 'mktemp']
 
@@ -507,11 +509,20 @@ def run_remote_script(peer_name: str, script_args: list, copy_script: bool = Fal
     """
     try:
         if copy_script:
+            # install(1) sets mode 0700 idempotently, and /run is not
+            # world-writable, so a non-privileged attacker cannot plant a
+            # symlink at the scp destination.
             subprocess.run(
-                ['scp'] + ssh_opts + ['-q', this_prog_path, f'{peer_name}:/tmp/'],
+                ['ssh'] + ssh_opts + [peer_name,
+                 f'install -d -m 0700 {REMOTE_SCRIPT_DIR}'],
+                check=True)
+            subprocess.run(
+                ['scp'] + ssh_opts + ['-q', this_prog_path,
+                 f'{peer_name}:{REMOTE_SCRIPT_DIR}/'],
                 check=True)
 
-        args = ['ssh'] + ssh_opts + [peer_name, f'/tmp/{this_prog_name}', '--json'] + script_args
+        args = ['ssh'] + ssh_opts + [peer_name,
+                f'{REMOTE_SCRIPT_DIR}/{this_prog_name}', '--json'] + script_args
 
         with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
             if json_object_hook:
@@ -1751,7 +1762,8 @@ def main() -> int:
     epilog = """It is intended for
              interactive use, as it updates its progress display every 3 seconds.
              It starts verifying operations between diskfull peers by copying
-             itself to those machines (/tmp/ folder) and running itself there. For
+             itself to those machines (/run/drbd-verify/) and running itself
+             there. For
              that, it requires logging into all peers by ssh without providing a
              password. Please use ssh keys and the ssh-agent to enable passwordless
              login.  It creates a file in the current working directory with the
