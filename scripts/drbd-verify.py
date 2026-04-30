@@ -557,12 +557,15 @@ def wait_verify(res_name: str, peer_node_id: int) -> None:
                 break
 
 
-def verify_peer(res_name: str, peer_json: dict) -> int:
+def verify_peer(res_name: str, peer_json: dict, skip_verify: bool = False) -> int:
     peer_node_id = peer_json['peer-node-id']
 
-    log(f' {host_name}-{peer_json["name"]} start', end='', flush=True)
-    subprocess.run(['drbdsetup', 'verify', res_name, str(peer_node_id), '0'])
-    wait_verify(res_name, peer_node_id)
+    if skip_verify:
+        log(f' {host_name}-{peer_json["name"]} skip-verify', end='', flush=True)
+    else:
+        log(f' {host_name}-{peer_json["name"]} start', end='', flush=True)
+        subprocess.run(['drbdsetup', 'verify', res_name, str(peer_node_id), '0'])
+        wait_verify(res_name, peer_node_id)
     oos = get_oos(res_name, peer_node_id)
     log(f'\r {host_name}-{peer_json["name"]} out-of-sync: {oos} KiB')
     return oos
@@ -681,7 +684,7 @@ def get_oos_bitmap(res_json: dict, peer: str, snapshot_path: str) -> tuple:
     return (bm_byte_per_bit, bitmap_data)
 
 
-def verify_res(res_json: dict, peers, level2: bool) -> dict:
+def verify_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) -> dict:
     res_name = res_json['name']
     diskful_peers = []
     result_json = {'oos': {}}
@@ -695,7 +698,7 @@ def verify_res(res_json: dict, peers, level2: bool) -> dict:
                 continue
             peer_disk_state = peer_json['peer_devices'][0]['peer-disk-state']
             if peer_disk_state not in ['Diskless', 'DUnknown']:
-                oos = verify_peer(res_name, peer_json)
+                oos = verify_peer(res_name, peer_json, skip_verify)
                 result_json['oos'][frozenset([host_name, peer_name])] = {'value_KiB': oos}
                 diskful_peers.append(peer_json)
     else:
@@ -710,6 +713,8 @@ def verify_res(res_json: dict, peers, level2: bool) -> dict:
                 continue
 
             script_args = ['--resource', res_name, '--level2', '--peers'] + peers
+            if skip_verify:
+                script_args.append('--skip-verify')
             log(f' {peer_name} [remote]', end='', flush=True)
 
             peer_result = run_remote_script(peer_name, script_args, copy_script=True)
@@ -1416,11 +1421,11 @@ def map_oos_to_partitions(oos_bitmap: tuple, kpartx: KpartxMappings) -> dict:
     return filtered_result
 
 
-def process_res(res_json: dict, peers, level2: bool) -> dict:
+def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) -> dict:
     res_name = res_json['name']
     entropy_map = {}
 
-    result_json = verify_res(res_json, peers, level2)
+    result_json = verify_res(res_json, peers, level2, skip_verify)
 
     # Check if we have any OOS that needs local analysis
     has_local_oos = any(
@@ -1758,6 +1763,9 @@ def main() -> int:
                             help='only output json, suspress progress output')
     arg_parser.add_argument('-r', '--resource', dest='res_names', type=str, nargs='*',
                             help='Opereate only on the specified resource')
+    arg_parser.add_argument('--skip-verify', dest='skip_verify', action='store_true',
+                            help='Skip the drbdsetup verify step and analyze the '
+                                 'currently out-of-sync blocks as reported by DRBD')
     arg_parser.add_argument('--level2', dest='level2', action='store_true',
                             help='For internal use, no recursion')
     arg_parser.add_argument('--entropy-only', dest='entropy_only', action='store_true',
@@ -1834,7 +1842,7 @@ def main() -> int:
             log(f'Skipping {res_name}: {reason}')
             continue
 
-        res_json = process_res(res_json, args.peers, args.level2)
+        res_json = process_res(res_json, args.peers, args.level2, args.skip_verify)
         if res_json['oos'] or args.level2:
             result_json[res_name] = res_json
         if not args.level2:
