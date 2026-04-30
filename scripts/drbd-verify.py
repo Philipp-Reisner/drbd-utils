@@ -346,11 +346,29 @@ class LVMSnapShot:
         self.snapshot_name = f'{lv_name}_snap_{timestamp}'
         self.snapshot_path = os.path.join(vg_path, self.snapshot_name)
 
+        # First char of lv_attr is 'V' for thinly-provisioned volumes.
+        # Thin snapshots share the pool, so they take no -L size and are
+        # created inactive with the skip-activation flag set by default.
+        result = subprocess.run(
+            ['lvs', '--noheadings', '-o', 'lv_attr', backing_dev],
+            check=True, capture_output=True, text=True)
+        self.is_thin = result.stdout.strip().startswith('V')
+
     def __enter__(self) -> 'LVMSnapShot':
+        if self.is_thin:
+            cmd = ['lvcreate', '-s', '-kn',
+                   '-n', self.snapshot_name, self.backing_dev]
+        else:
+            cmd = ['lvcreate', '-s', '-L', self.snapshot_size,
+                   '-n', self.snapshot_name, self.backing_dev]
         subprocess.run(
-            ['lvcreate', '-s', '-L', self.snapshot_size,
-             '-n', self.snapshot_name, self.backing_dev],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            cmd, check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        if self.is_thin:
+            subprocess.run(
+                ['lvchange', '-ay', self.snapshot_path],
+                check=True,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
