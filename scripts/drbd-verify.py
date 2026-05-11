@@ -334,11 +334,28 @@ def run_fsck_on_partitions(kpartx: 'KpartxMappings') -> dict:
     return results
 
 
-class LVMSnapShot:
+class Snapshot:
+    """Context manager exposing a read-only block device of a DRBD
+    backing volume at ``snapshot_path`` while inside ``with``.
+    Subclasses provide the storage-specific create/destroy."""
+
+    snapshot_path: str
+
+    def __init__(self, backing_dev: str):
+        self.backing_dev = backing_dev
+
+    def __enter__(self) -> 'Snapshot':
+        raise NotImplementedError
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        raise NotImplementedError
+
+
+class LVMSnapShot(Snapshot):
     """Context manager for creating and managing LVM snapshots."""
 
     def __init__(self, backing_dev: str, snapshot_size: str = '1G'):
-        self.backing_dev = backing_dev
+        super().__init__(backing_dev)
         self.snapshot_size = snapshot_size
 
         lv_name = os.path.basename(backing_dev)
@@ -378,6 +395,83 @@ class LVMSnapShot:
             ['lvremove', '-f', self.snapshot_path],
             check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         return False
+
+
+def zfs_dataset_for(backing_dev: str) -> str:
+    """Return the ZFS dataset name (``<pool>/<dataset>``) if
+    ``backing_dev`` is a zvol, else ``None``. DRBD may report either
+    the ``/dev/zvol/<pool>/<dataset>`` symlink or the resolved
+    ``/dev/zdN`` path, so reverse-match by walking ``/dev/zvol/``."""
+    zvol_root = '/dev/zvol'
+    if not os.path.isdir(zvol_root):
+        return None
+    target = os.path.realpath(backing_dev)
+    for dirpath, _dirnames, filenames in os.walk(zvol_root):
+        for name in filenames:
+            link = os.path.join(dirpath, name)
+            if os.path.realpath(link) == target:
+                return os.path.relpath(link, zvol_root)
+    return None
+
+
+class ZFSSnapshot(Snapshot):
+    """Context manager backed by a ZFS clone of a fresh snapshot."""
+
+    def __init__(self, backing_dev: str, dataset: str):
+        super().__init__(backing_dev)
+        self.dataset = dataset
+        timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
+        self.snap_full = f'{dataset}@drbdverify_{timestamp}'
+        self.clone_full = f'{dataset}_drbdverify_{timestamp}'
+        self.snapshot_path = f'/dev/zvol/{self.clone_full}'
+
+    def __enter__(self) -> 'ZFSSnapshot':
+        subprocess.run(
+            ['zfs', 'snapshot', self.snap_full],
+            check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # volmode=dev: force the clone to appear as a block device
+        # regardless of the pool default. The clone is read/write
+        # because drbdmeta opens the device O_RDWR even for dump-md.
+        subprocess.run(
+            ['zfs', 'clone',
+             '-o', 'volmode=dev',
+             self.snap_full, self.clone_full],
+            check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Wait for udev to create /dev/zvol/<pool>/<clone>.
+        subprocess.run(
+            ['udevadm', 'settle'], check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        # Wait for queued udev events from device users (drbdmeta,
+        # entropy byte reads, kpartx) to drain. Without this, the
+        # kernel may still hold a brief ``bd_holder`` reference on
+        # the zvol and ``zfs destroy`` fails with "dataset is busy".
+        subprocess.run(
+            ['udevadm', 'settle'], check=False,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        # Destroy the clone first; the snapshot can't go while a
+        # clone of it exists.
+        subprocess.run(
+            ['zfs', 'destroy', self.clone_full],
+            check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        subprocess.run(
+            ['zfs', 'destroy', self.snap_full],
+            check=True,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        return False
+
+
+def make_backing_snapshot(backing_dev: str) -> Snapshot:
+    """Pick the snapshot backend based on the backing device type."""
+    dataset = zfs_dataset_for(backing_dev)
+    if dataset:
+        return ZFSSnapshot(backing_dev, dataset)
+    return LVMSnapShot(backing_dev)
 
 
 class KpartxMappings:
@@ -1480,7 +1574,7 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
     # We have local OOS - create a single snapshot for all analysis
     backing_dev = backing_dev_res(res_name)
 
-    with LVMSnapShot(backing_dev) as snapshot:
+    with make_backing_snapshot(backing_dev) as snapshot:
         with KpartxMappings(snapshot.snapshot_path) as kpartx:
             # Run filesystem checks on partitions (before mounting for file analysis)
             log(' Running filesystem checks on local partitions...', end='', flush=True)
@@ -1822,7 +1916,7 @@ def main() -> int:
         backing_dev = backing_dev_res(res_json['name'])
 
         # Create snapshot for consistent reads
-        with LVMSnapShot(backing_dev) as snapshot:
+        with make_backing_snapshot(backing_dev) as snapshot:
             oos_bitmap = get_oos_bitmap(res_json, peer_name, snapshot.snapshot_path)
             oos_blocks_entropy = get_oos_blocks_entropy(snapshot.snapshot_path, *oos_bitmap)
 
@@ -1841,7 +1935,7 @@ def main() -> int:
         backing_dev = backing_dev_res(res_json['name'])
 
         # Create snapshot and run fsck on partitions
-        with LVMSnapShot(backing_dev) as snapshot:
+        with make_backing_snapshot(backing_dev) as snapshot:
             with KpartxMappings(snapshot.snapshot_path) as kpartx:
                 fsck_results = run_fsck_on_partitions(kpartx)
 
