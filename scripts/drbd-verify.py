@@ -521,8 +521,12 @@ def run_remote_script(peer_name: str, script_args: list, copy_script: bool = Fal
                  f'{peer_name}:{REMOTE_SCRIPT_DIR}/'],
                 check=True)
 
+        # Invoke via python3 explicitly so the script also runs on hosts
+        # that mount /run with noexec (e.g. Ubuntu). noexec blocks execve()
+        # of the script's inode but not reading it as input to python3.
         args = ['ssh'] + ssh_opts + [peer_name,
-                f'{REMOTE_SCRIPT_DIR}/{this_prog_name}', '--json'] + script_args
+                'python3', f'{REMOTE_SCRIPT_DIR}/{this_prog_name}',
+                '--json'] + script_args
 
         with subprocess.Popen(args, stdout=subprocess.PIPE) as p:
             if json_object_hook:
