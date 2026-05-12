@@ -351,14 +351,23 @@ def run_silent(cmd: list, check: bool = True) -> subprocess.CompletedProcess:
 
 
 class Snapshot:
-    """Context manager exposing a read-only block device of a DRBD
-    backing volume at ``snapshot_path`` while inside ``with``.
-    Subclasses provide the storage-specific create/destroy."""
+    """Context manager exposing a block device of a DRBD backing
+    volume at ``snapshot_path`` while inside ``with``. Subclasses
+    provide the storage-specific create/destroy.
+
+    If snapshot creation fails (e.g. VG/pool out of space), the
+    subclass falls back to ``snapshot_path == backing_dev`` and
+    sets ``snapshot_taken = False``. Callers check that flag to
+    decide whether to attempt fsck/file-analysis (both require a
+    stable view) or skip to entropy-only analysis."""
 
     snapshot_path: str
+    snapshot_taken: bool
 
     def __init__(self, backing_dev: str):
         self.backing_dev = backing_dev
+        self.snapshot_path = backing_dev
+        self.snapshot_taken = False
 
     def __enter__(self) -> 'Snapshot':
         raise NotImplementedError
@@ -379,7 +388,12 @@ class LVMSnapShot(Snapshot):
 
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
         self.snapshot_name = f'{lv_name}_snap_{timestamp}'
-        self.snapshot_path = os.path.join(vg_path, self.snapshot_name)
+        # Path that the snapshot WILL have if creation succeeds. We
+        # only commit it to ``self.snapshot_path`` in __enter__ after
+        # a successful lvcreate, so the fallback default
+        # (snapshot_path == backing_dev from the base class) holds on
+        # failure.
+        self._planned_snapshot_path = os.path.join(vg_path, self.snapshot_name)
 
         # First char of lv_attr is 'V' for thinly-provisioned volumes.
         # Thin snapshots share the pool, so they take no -L size and are
@@ -395,13 +409,28 @@ class LVMSnapShot(Snapshot):
         else:
             cmd = ['lvcreate', '-s', '-L', self.snapshot_size,
                    '-n', self.snapshot_name, self.backing_dev]
-        run_silent(cmd)
-        if self.is_thin:
-            run_silent(['lvchange', '-ay', self.snapshot_path])
+        lvcreate_ok = False
+        try:
+            run_silent(cmd)
+            lvcreate_ok = True
+            if self.is_thin:
+                run_silent(['lvchange', '-ay', self._planned_snapshot_path])
+            self.snapshot_path = self._planned_snapshot_path
+            self.snapshot_taken = True
+        except subprocess.CalledProcessError:
+            print(f'Warning: snapshot of {self.backing_dev} failed; '
+                  f'falling back to entropy-only mode (no fsck/file '
+                  f'analysis)', file=sys.stderr)
+            if lvcreate_ok:
+                # lvcreate produced an inactive snapshot but lvchange
+                # -ay couldn't activate it. Tear it down.
+                run_silent(['lvremove', '-f', self._planned_snapshot_path],
+                           check=False)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        run_silent(['lvremove', '-f', self.snapshot_path])
+        if self.snapshot_taken:
+            run_silent(['lvremove', '-f', self.snapshot_path])
         return False
 
 
@@ -431,21 +460,42 @@ class ZFSSnapshot(Snapshot):
         timestamp = datetime.datetime.now().strftime('%Y%m%d_%H%M%S')
         self.snap_full = f'{dataset}@drbdverify_{timestamp}'
         self.clone_full = f'{dataset}_drbdverify_{timestamp}'
-        self.snapshot_path = f'/dev/zvol/{self.clone_full}'
+        # Path the clone WILL have if creation succeeds. Only
+        # committed to ``self.snapshot_path`` after a successful
+        # ``zfs clone`` so the fallback default (== backing_dev)
+        # holds on failure.
+        self._planned_snapshot_path = f'/dev/zvol/{self.clone_full}'
 
     def __enter__(self) -> 'ZFSSnapshot':
-        run_silent(['zfs', 'snapshot', self.snap_full])
-        # volmode=dev: force the clone to appear as a block device
-        # regardless of the pool default. The clone is read/write
-        # because drbdmeta opens the device O_RDWR even for dump-md.
-        run_silent(
-            ['zfs', 'clone', '-o', 'volmode=dev',
-             self.snap_full, self.clone_full])
-        # Wait for udev to create /dev/zvol/<pool>/<clone>.
-        run_silent(['udevadm', 'settle'], check=False)
+        snapshot_ok = False
+        try:
+            run_silent(['zfs', 'snapshot', self.snap_full])
+            snapshot_ok = True
+            # volmode=dev: force the clone to appear as a block
+            # device regardless of the pool default. The clone is
+            # read/write because drbdmeta opens the device O_RDWR
+            # even for dump-md.
+            run_silent(
+                ['zfs', 'clone', '-o', 'volmode=dev',
+                 self.snap_full, self.clone_full])
+            # Wait for udev to create /dev/zvol/<pool>/<clone>.
+            run_silent(['udevadm', 'settle'], check=False)
+            self.snapshot_path = self._planned_snapshot_path
+            self.snapshot_taken = True
+        except subprocess.CalledProcessError:
+            print(f'Warning: snapshot of {self.backing_dev} failed; '
+                  f'falling back to entropy-only mode (no fsck/file '
+                  f'analysis)', file=sys.stderr)
+            if snapshot_ok:
+                # ``zfs snapshot`` succeeded but ``zfs clone``
+                # didn't. Drop the orphan snapshot.
+                run_silent(['zfs', 'destroy', self.snap_full],
+                           check=False)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        if not self.snapshot_taken:
+            return False
         # Wait for queued udev events from device users (drbdmeta,
         # entropy byte reads, kpartx) to drain. Without this, the
         # kernel may still hold a brief ``bd_holder`` reference on
@@ -543,6 +593,26 @@ class KpartxMappings:
             if block_start_sector <= part_end and block_end_sector >= part_start:
                 return name
 
+        return None
+
+
+class NoKpartxMappings:
+    """Drop-in replacement for ``KpartxMappings`` used when no
+    snapshot was taken. Exposes the same surface but with no
+    partitions, so partition-keyed loops in the caller naturally
+    degrade to no-op."""
+
+    def __init__(self, _device_path: str):
+        self.partitions = {}
+        self.has_partitions = False
+
+    def __enter__(self) -> 'NoKpartxMappings':
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
+        return False
+
+    def get_partition_for_offset(self, _byte_offset: int, _block_size: int) -> Optional[str]:
         return None
 
 
@@ -1559,35 +1629,49 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
     backing_dev = backing_dev_res(res_name)
 
     with make_backing_snapshot(backing_dev) as snapshot:
-        with KpartxMappings(snapshot.snapshot_path) as kpartx:
+        # Without a snapshot, kpartx-on-a-live-backing-device is
+        # unsafe (concurrent writes during fsck), so substitute a
+        # stub that reports no partitions and skip fsck/file
+        # analysis entirely.
+        kpartx_cls = (KpartxMappings if snapshot.snapshot_taken
+                      else NoKpartxMappings)
+        with kpartx_cls(snapshot.snapshot_path) as kpartx:
             # Run filesystem checks on partitions (before mounting for file analysis)
-            log(' Running filesystem checks on local partitions...', end='', flush=True)
-            local_fsck_results = run_fsck_on_partitions(kpartx)
-            if local_fsck_results:
-                total_errors = sum(r['errors'] for r in local_fsck_results.values())
-                total_warnings = sum(r['warnings'] for r in local_fsck_results.values())
-                log(f'\r Filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
-                for part_name, fsck_info in local_fsck_results.items():
-                    if fsck_info['errors'] > 0 or fsck_info['warnings'] > 0:
-                        log(f'   {part_name} ({fsck_info["fstype"]}): '
-                            f'{fsck_info["errors"]} errors, {fsck_info["warnings"]} warnings')
+            if snapshot.snapshot_taken:
+                log(' Running filesystem checks on local partitions...', end='', flush=True)
+                local_fsck_results = run_fsck_on_partitions(kpartx)
+                if local_fsck_results:
+                    total_errors = sum(r['errors'] for r in local_fsck_results.values())
+                    total_warnings = sum(r['warnings'] for r in local_fsck_results.values())
+                    log(f'\r Filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
+                    for part_name, fsck_info in local_fsck_results.items():
+                        if fsck_info['errors'] > 0 or fsck_info['warnings'] > 0:
+                            log(f'   {part_name} ({fsck_info["fstype"]}): '
+                                f'{fsck_info["errors"]} errors, {fsck_info["warnings"]} warnings')
+                else:
+                    log(f'\r Filesystem check: no supported filesystems found\x1b[K')
             else:
-                log(f'\r Filesystem check: no supported filesystems found\x1b[K')
+                local_fsck_results = {}
+                log(' Filesystem check skipped: no snapshot available')
 
-            # Fetch remote fsck results for each peer with OOS
+            # Fetch remote fsck results for each peer with OOS. Skip
+            # entirely without a local snapshot: we can't compare
+            # without local fsck, and the peer might also be unable
+            # to snapshot.
             peer_fsck_results = {}  # peer_name -> {partition_name: fsck_result}
-            for connection_hosts, oos_dict in result_json['oos'].items():
-                if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
-                    [peer_name] = connection_hosts - {host_name}
-                    log(f' Fetching filesystem check from {peer_name}...', end='', flush=True)
-                    peer_fsck = fetch_peer_fsck(peer_name, res_name)
-                    peer_fsck_results[peer_name] = peer_fsck
-                    if peer_fsck:
-                        total_errors = sum(r['errors'] for r in peer_fsck.values())
-                        total_warnings = sum(r['warnings'] for r in peer_fsck.values())
-                        log(f'\r {peer_name} filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
-                    else:
-                        log(f'\r {peer_name} filesystem check: no supported filesystems found\x1b[K')
+            if snapshot.snapshot_taken:
+                for connection_hosts, oos_dict in result_json['oos'].items():
+                    if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
+                        [peer_name] = connection_hosts - {host_name}
+                        log(f' Fetching filesystem check from {peer_name}...', end='', flush=True)
+                        peer_fsck = fetch_peer_fsck(peer_name, res_name)
+                        peer_fsck_results[peer_name] = peer_fsck
+                        if peer_fsck:
+                            total_errors = sum(r['errors'] for r in peer_fsck.values())
+                            total_warnings = sum(r['warnings'] for r in peer_fsck.values())
+                            log(f'\r {peer_name} filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
+                        else:
+                            log(f'\r {peer_name} filesystem check: no supported filesystems found\x1b[K')
 
             # Collect all bitmaps and entropy data within snapshot context
             local_bitmaps = {}  # peer_name -> (bm_byte_per_bit, bitmap_data)
@@ -1629,38 +1713,40 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
                         result_json['oos'][connection_hosts][f'{host_name} higher'] = local_higher
                         result_json['oos'][connection_hosts][f'{peer_name} higher'] = peer_higher
                         result_json['oos'][connection_hosts]['block_size'] = bm_byte_per_bit
+                        result_json['oos'][connection_hosts]['snapshot'] = snapshot.snapshot_taken
 
-                        # Map OOS blocks to partitions
-                        oos_by_partition = map_oos_to_partitions(oos_bitmap, kpartx)
-                        # Store full info including blocks for later file analysis
-                        oos_dict['_partitions_with_blocks'] = oos_by_partition
-                        # Store cleaned version (without blocks) for JSON output
-                        result_json['oos'][connection_hosts]['partitions'] = {
-                            name: {'oos_kib': info['oos_kib'], 'fstype': info['fstype']}
-                            for name, info in oos_by_partition.items()
-                        }
+                        if snapshot.snapshot_taken:
+                            # Map OOS blocks to partitions
+                            oos_by_partition = map_oos_to_partitions(oos_bitmap, kpartx)
+                            # Store full info including blocks for later file analysis
+                            oos_dict['_partitions_with_blocks'] = oos_by_partition
+                            # Store cleaned version (without blocks) for JSON output
+                            result_json['oos'][connection_hosts]['partitions'] = {
+                                name: {'oos_kib': info['oos_kib'], 'fstype': info['fstype']}
+                                for name, info in oos_by_partition.items()
+                            }
 
-                        # Report unpartitioned OOS blocks
-                        if 'unpartitioned' in oos_by_partition:
-                            unpart = oos_by_partition['unpartitioned']
-                            log(f' WARNING: {unpart["oos_kib"]} KiB of OOS data is outside any partition')
-                            log('   (GPT/MBR header, gaps between partitions, or space after last partition)')
+                            # Report unpartitioned OOS blocks
+                            if 'unpartitioned' in oos_by_partition:
+                                unpart = oos_by_partition['unpartitioned']
+                                log(f' WARNING: {unpart["oos_kib"]} KiB of OOS data is outside any partition')
+                                log('   (GPT/MBR header, gaps between partitions, or space after last partition)')
 
-                        # Store fsck results for this connection
-                        local_errors = sum(r['errors'] for r in local_fsck_results.values())
-                        local_warnings = sum(r['warnings'] for r in local_fsck_results.values())
-                        peer_fsck = peer_fsck_results.get(peer_name, {})
-                        peer_errors = sum(r['errors'] for r in peer_fsck.values())
-                        peer_warnings = sum(r['warnings'] for r in peer_fsck.values())
+                            # Store fsck results for this connection
+                            local_errors = sum(r['errors'] for r in local_fsck_results.values())
+                            local_warnings = sum(r['warnings'] for r in local_fsck_results.values())
+                            peer_fsck = peer_fsck_results.get(peer_name, {})
+                            peer_errors = sum(r['errors'] for r in peer_fsck.values())
+                            peer_warnings = sum(r['warnings'] for r in peer_fsck.values())
 
-                        oos_dict['_fsck'] = {
-                            host_name: {'errors': local_errors, 'warnings': local_warnings},
-                            peer_name: {'errors': peer_errors, 'warnings': peer_warnings}
-                        }
-                        result_json['oos'][connection_hosts]['fsck'] = {
-                            host_name: {'errors': local_errors, 'warnings': local_warnings},
-                            peer_name: {'errors': peer_errors, 'warnings': peer_warnings}
-                        }
+                            oos_dict['_fsck'] = {
+                                host_name: {'errors': local_errors, 'warnings': local_warnings},
+                                peer_name: {'errors': peer_errors, 'warnings': peer_warnings}
+                            }
+                            result_json['oos'][connection_hosts]['fsck'] = {
+                                host_name: {'errors': local_errors, 'warnings': local_warnings},
+                                peer_name: {'errors': peer_errors, 'warnings': peer_warnings}
+                            }
 
                     else:
                         [peer_name1, peer_name2] = sorted(connection_hosts)
@@ -1761,10 +1847,12 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
                         else:
                             log(f'\r Partition {part_name}: could not determine affected files ({method})\x1b[K')
 
-                    # Store file analysis results
-                    oos_dict['files_affected'] = files_affected
-                    if all_affected_files:
-                        oos_dict['affected_files'] = sorted(list(all_affected_files))
+                    # Store file analysis results (only meaningful
+                    # if we had a snapshot to mount and inspect)
+                    if snapshot.snapshot_taken:
+                        oos_dict['files_affected'] = files_affected
+                        if all_affected_files:
+                            oos_dict['affected_files'] = sorted(list(all_affected_files))
 
                     # Generate resync suggestion
                     source, target = determine_resync_direction(
@@ -1788,10 +1876,11 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
                         'connection': f'{host_name}-{peer_name}',
                         'source': source,
                         'target': target,
-                        'files_affected': files_affected,
                         'decision_reason': decision_reason,
                         'commands': commands
                     }
+                    if snapshot.snapshot_taken:
+                        suggestion['files_affected'] = files_affected
                     result_json['resync_suggestions'].append(suggestion)
 
                     # Output suggestion
@@ -1918,10 +2007,16 @@ def main() -> int:
         res_json = work[0]
         backing_dev = backing_dev_res(res_json['name'])
 
-        # Create snapshot and run fsck on partitions
+        # Create snapshot and run fsck on partitions. If the
+        # snapshot can't be taken (e.g. VG/pool full on this
+        # remote), return an empty dict: fsck on the live backing
+        # device is not safe.
         with make_backing_snapshot(backing_dev) as snapshot:
-            with KpartxMappings(snapshot.snapshot_path) as kpartx:
-                fsck_results = run_fsck_on_partitions(kpartx)
+            if snapshot.snapshot_taken:
+                with KpartxMappings(snapshot.snapshot_path) as kpartx:
+                    fsck_results = run_fsck_on_partitions(kpartx)
+            else:
+                fsck_results = {}
 
         print(json.dumps(fsck_results))
         return 0
