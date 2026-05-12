@@ -782,8 +782,7 @@ def get_oos_bitmap(res_json: dict, peer: str, snapshot_path: str) -> tuple:
 
     with subprocess.Popen(
             ['drbdmeta', '0', 'v09', snapshot_path, 'internal', 'dump-md', '--force'],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE) as proc:
+            stdout=subprocess.PIPE) as proc:
         bm_byte_per_bit, bitmap_data = parse_bitmap_for_peer(proc.stdout, peer_node_id)
 
         proc.wait()
