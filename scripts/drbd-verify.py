@@ -334,6 +334,22 @@ def run_fsck_on_partitions(kpartx: 'KpartxMappings') -> dict:
     return results
 
 
+def run_silent(cmd: list, check: bool = True) -> subprocess.CompletedProcess:
+    """Run ``cmd`` discarding output on success. On non-zero exit, print
+    captured stdout and stderr to fd 2; raise CalledProcessError if
+    ``check`` is True. Safe against the PIPE-buffer deadlock because
+    subprocess.run drains both streams via communicate()."""
+    result = subprocess.run(cmd, capture_output=True, text=True)
+    if result.returncode != 0:
+        if result.stdout:
+            print(result.stdout, end='', file=sys.stderr)
+        if result.stderr:
+            print(result.stderr, end='', file=sys.stderr)
+        if check:
+            result.check_returncode()
+    return result
+
+
 class Snapshot:
     """Context manager exposing a read-only block device of a DRBD
     backing volume at ``snapshot_path`` while inside ``with``.
@@ -368,9 +384,8 @@ class LVMSnapShot(Snapshot):
         # First char of lv_attr is 'V' for thinly-provisioned volumes.
         # Thin snapshots share the pool, so they take no -L size and are
         # created inactive with the skip-activation flag set by default.
-        result = subprocess.run(
-            ['lvs', '--noheadings', '-o', 'lv_attr', backing_dev],
-            check=True, capture_output=True, text=True)
+        result = run_silent(
+            ['lvs', '--noheadings', '-o', 'lv_attr', backing_dev])
         self.is_thin = result.stdout.strip().startswith('V')
 
     def __enter__(self) -> 'LVMSnapShot':
@@ -380,20 +395,13 @@ class LVMSnapShot(Snapshot):
         else:
             cmd = ['lvcreate', '-s', '-L', self.snapshot_size,
                    '-n', self.snapshot_name, self.backing_dev]
-        subprocess.run(
-            cmd, check=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(cmd)
         if self.is_thin:
-            subprocess.run(
-                ['lvchange', '-ay', self.snapshot_path],
-                check=True,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            run_silent(['lvchange', '-ay', self.snapshot_path])
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
-        subprocess.run(
-            ['lvremove', '-f', self.snapshot_path],
-            check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(['lvremove', '-f', self.snapshot_path])
         return False
 
 
@@ -426,23 +434,15 @@ class ZFSSnapshot(Snapshot):
         self.snapshot_path = f'/dev/zvol/{self.clone_full}'
 
     def __enter__(self) -> 'ZFSSnapshot':
-        subprocess.run(
-            ['zfs', 'snapshot', self.snap_full],
-            check=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(['zfs', 'snapshot', self.snap_full])
         # volmode=dev: force the clone to appear as a block device
         # regardless of the pool default. The clone is read/write
         # because drbdmeta opens the device O_RDWR even for dump-md.
-        subprocess.run(
-            ['zfs', 'clone',
-             '-o', 'volmode=dev',
-             self.snap_full, self.clone_full],
-            check=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(
+            ['zfs', 'clone', '-o', 'volmode=dev',
+             self.snap_full, self.clone_full])
         # Wait for udev to create /dev/zvol/<pool>/<clone>.
-        subprocess.run(
-            ['udevadm', 'settle'], check=False,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(['udevadm', 'settle'], check=False)
         return self
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
@@ -450,19 +450,11 @@ class ZFSSnapshot(Snapshot):
         # entropy byte reads, kpartx) to drain. Without this, the
         # kernel may still hold a brief ``bd_holder`` reference on
         # the zvol and ``zfs destroy`` fails with "dataset is busy".
-        subprocess.run(
-            ['udevadm', 'settle'], check=False,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(['udevadm', 'settle'], check=False)
         # Destroy the clone first; the snapshot can't go while a
         # clone of it exists.
-        subprocess.run(
-            ['zfs', 'destroy', self.clone_full],
-            check=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        subprocess.run(
-            ['zfs', 'destroy', self.snap_full],
-            check=True,
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        run_silent(['zfs', 'destroy', self.clone_full])
+        run_silent(['zfs', 'destroy', self.snap_full])
         return False
 
 
@@ -526,9 +518,7 @@ class KpartxMappings:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if self.has_partitions:
-            subprocess.run(
-                ['kpartx', '-dv', self.device_path],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            run_silent(['kpartx', '-dv', self.device_path], check=False)
         return False
 
     def get_partition_for_offset(self, byte_offset: int, block_size: int) -> Optional[str]:
@@ -606,14 +596,12 @@ def run_remote_script(peer_name: str, script_args: list, copy_script: bool = Fal
             # install(1) sets mode 0700 idempotently, and /run is not
             # world-writable, so a non-privileged attacker cannot plant a
             # symlink at the scp destination.
-            subprocess.run(
+            run_silent(
                 ['ssh'] + ssh_opts + [peer_name,
-                 f'install -d -m 0700 {REMOTE_SCRIPT_DIR}'],
-                check=True)
-            subprocess.run(
+                 f'install -d -m 0700 {REMOTE_SCRIPT_DIR}'])
+            run_silent(
                 ['scp'] + ssh_opts + ['-q', this_prog_path,
-                 f'{peer_name}:{REMOTE_SCRIPT_DIR}/'],
-                check=True)
+                 f'{peer_name}:{REMOTE_SCRIPT_DIR}/'])
 
         # Invoke via python3 explicitly so the script also runs on hosts
         # that mount /run with noexec (e.g. Ubuntu). noexec blocks execve()
@@ -673,7 +661,7 @@ def verify_peer(res_name: str, peer_json: dict, skip_verify: bool = False) -> in
         log(f' {host_name}-{peer_json["name"]} skip-verify', end='', flush=True)
     else:
         log(f' {host_name}-{peer_json["name"]} start', end='', flush=True)
-        subprocess.run(['drbdsetup', 'verify', res_name, str(peer_node_id), '0'])
+        run_silent(['drbdsetup', 'verify', res_name, str(peer_node_id), '0'])
         wait_verify(res_name, peer_node_id)
     oos = get_oos(res_name, peer_node_id)
     log(f'\r {host_name}-{peer_json["name"]} out-of-sync: {oos} KiB')
@@ -953,10 +941,9 @@ class PartitionMount:
             mount_opts.append('nouuid')
 
         try:
-            subprocess.run(
+            run_silent(
                 ['mount', '-t', self.fstype, '-o', ','.join(mount_opts),
-                 self.device_path, self.mountpoint],
-                check=True, capture_output=True)
+                 self.device_path, self.mountpoint])
         except subprocess.CalledProcessError:
             os.rmdir(self.mountpoint)
             self.mountpoint = None
@@ -966,9 +953,7 @@ class PartitionMount:
 
     def __exit__(self, exc_type, exc_val, exc_tb) -> bool:
         if self.mountpoint:
-            subprocess.run(
-                ['umount', self.mountpoint],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            run_silent(['umount', self.mountpoint], check=False)
             try:
                 os.rmdir(self.mountpoint)
             except OSError:
