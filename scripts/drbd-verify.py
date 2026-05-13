@@ -845,12 +845,21 @@ def get_oos_bitmap(res_json: dict, peer: str, snapshot_path: str) -> tuple:
     """
     [peer_node_id] = [conn['peer-node-id'] for conn in res_json['connections'] if conn['name'] == peer]
 
-    with subprocess.Popen(
-            ['drbdmeta', '0', 'v09', snapshot_path, 'internal', 'dump-md', '--force'],
-            stdout=subprocess.PIPE) as proc:
-        bm_byte_per_bit, bitmap_data = parse_bitmap_for_peer(proc.stdout, peer_node_id)
+    with tempfile.TemporaryFile() as stderr_file:
+        with subprocess.Popen(
+                ['drbdmeta', '0', 'v09', snapshot_path, 'internal', 'dump-md', '--force'],
+                stdout=subprocess.PIPE,
+                stderr=stderr_file) as proc:
+            bm_byte_per_bit, bitmap_data = parse_bitmap_for_peer(proc.stdout, peer_node_id)
+            proc.wait()
 
-        proc.wait()
+        stderr_file.seek(0)
+        for raw_line in stderr_file:
+            if b'Found meta data is "unclean"' in raw_line:
+                continue
+            sys.stderr.buffer.write(raw_line)
+        sys.stderr.flush()
+
         if proc.returncode != 0:
             raise subprocess.CalledProcessError(proc.returncode, proc.args)
 
