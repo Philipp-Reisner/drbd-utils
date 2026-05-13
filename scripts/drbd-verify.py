@@ -819,6 +819,13 @@ def parse_bitmap_for_peer(metadata_stream, peer_node_id: int) -> tuple:
 
             raise RuntimeError(f'Unexpected characters {line} found in metadata')
 
+    # Drain any remaining bytes. dump-md continues to emit other
+    # peers' bitmap[] sections plus trailing history after the one
+    # we parsed; without consuming them, drbdmeta blocks on a full
+    # stdout pipe (~64 KiB) and the caller's proc.wait() deadlocks.
+    while metadata_stream.read(65536):
+        pass
+
     return (bm_byte_per_bit, bytes(result))
 
 
@@ -1629,6 +1636,12 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
     backing_dev = backing_dev_res(res_name)
 
     with make_backing_snapshot(backing_dev) as snapshot:
+        local_bitmaps = {}  # peer_name -> (bm_byte_per_bit, bitmap_data)
+        for connection_hosts, oos_dict in result_json['oos'].items():
+            if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
+                [peer_name] = connection_hosts - {host_name}
+                local_bitmaps[peer_name] = get_oos_bitmap(res_json, peer_name, snapshot.snapshot_path)
+
         # Without a snapshot, kpartx-on-a-live-backing-device is
         # unsafe (concurrent writes during fsck), so substitute a
         # stub that reports no partitions and skip fsck/file
@@ -1672,14 +1685,6 @@ def process_res(res_json: dict, peers, level2: bool, skip_verify: bool = False) 
                             log(f'\r {peer_name} filesystem check: {total_errors} errors, {total_warnings} warnings\x1b[K')
                         else:
                             log(f'\r {peer_name} filesystem check: no supported filesystems found\x1b[K')
-
-            # Collect all bitmaps and entropy data within snapshot context
-            local_bitmaps = {}  # peer_name -> (bm_byte_per_bit, bitmap_data)
-
-            for connection_hosts, oos_dict in result_json['oos'].items():
-                if oos_dict['value_KiB'] > 0 and host_name in connection_hosts:
-                    [peer_name] = connection_hosts - {host_name}
-                    local_bitmaps[peer_name] = get_oos_bitmap(res_json, peer_name, snapshot.snapshot_path)
 
             # Calculate entropy for local OOS blocks (using snapshot)
             for connection_hosts, oos_dict in result_json['oos'].items():
